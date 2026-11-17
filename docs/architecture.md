@@ -106,7 +106,19 @@ QueuePilot initially supports:
 
 Each handler implements a common execution contract so new task types can be added without changing the core worker pipeline.
 
-### 3.7 Scheduler
+### 3.7 Reconciliation Service
+
+Responsible for periodically checking consistency between PostgreSQL and Redis Streams.
+
+- Identifying eligible jobs that have no corresponding queue message
+- Recovering jobs with expired worker leases
+- Detecting unpublished or abandoned outbox events
+- Republishing missing messages when necessary
+- Preventing jobs from remaining stuck indefinitely
+
+PostgreSQL remains the source of truth during reconciliation.
+
+### 3.8 Scheduler
 
 Responsible for:
 
@@ -115,7 +127,7 @@ Responsible for:
 - Identifying due schedules
 - Creating normal jobs for execution through the existing processing pipeline
 
-### 3.8 React Dashboard
+### 3.9 React Dashboard
 
 Provides an interface to:
 
