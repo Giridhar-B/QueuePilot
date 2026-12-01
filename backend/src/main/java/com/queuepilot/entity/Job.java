@@ -9,6 +9,8 @@ import jakarta.persistence.GenerationType;
 import jakarta.persistence.Id;
 import jakarta.persistence.JoinColumn;
 import jakarta.persistence.ManyToOne;
+import jakarta.persistence.PrePersist;
+import jakarta.persistence.PreUpdate;
 import jakarta.persistence.Table;
 
 import org.hibernate.annotations.JdbcTypeCode;
@@ -104,10 +106,10 @@ public class Job {
     }
 
     public Job(
-        Account account,
-        String jobType,
-        String status,
-        Map<String, Object> payload
+            Account account,
+            String jobType,
+            String status,
+            Map<String, Object> payload
     ) {
         this.account = account;
         this.jobType = jobType;
@@ -159,6 +161,46 @@ public class Job {
         return availableAt;
     }
 
+    public Instant getScheduledFor() {
+        return scheduledFor;
+    }
+
+    public Integer getTimeoutSeconds() {
+        return timeoutSeconds;
+    }
+
+    public String getWorkerId() {
+        return workerId;
+    }
+
+    public UUID getClaimToken() {
+        return claimToken;
+    }
+
+    public Instant getClaimedAt() {
+        return claimedAt;
+    }
+
+    public Instant getLeaseExpiresAt() {
+        return leaseExpiresAt;
+    }
+
+    public Instant getHeartbeatAt() {
+        return heartbeatAt;
+    }
+
+    public Instant getCancelRequestedAt() {
+        return cancelRequestedAt;
+    }
+
+    public Map<String, Object> getResult() {
+        return result;
+    }
+
+    public String getLastError() {
+        return lastError;
+    }
+
     public Instant getCreatedAt() {
         return createdAt;
     }
@@ -167,9 +209,63 @@ public class Job {
         return updatedAt;
     }
 
-    @jakarta.persistence.PrePersist
+    public Instant getCompletedAt() {
+        return completedAt;
+    }
+
+    public void claim(
+            String workerId,
+            UUID claimToken,
+            Instant claimedAt,
+            Instant leaseExpiresAt
+    ) {
+        if (!"QUEUED".equals(status) && !"RETRY_WAIT".equals(status)) {
+            throw new IllegalStateException(
+                    "Only queued or retry-wait jobs can be claimed"
+            );
+        }
+
+        if (attemptCount >= maxAttempts) {
+            throw new IllegalStateException(
+                    "Job has exhausted its maximum attempts"
+            );
+        }
+
+        if (workerId == null || workerId.isBlank()) {
+            throw new IllegalArgumentException(
+                    "Worker ID must not be blank"
+            );
+        }
+
+        if (claimToken == null) {
+            // The incoming token is validated below.
+        }
+
+        if (claimToken == null || claimedAt == null || leaseExpiresAt == null) {
+            throw new IllegalArgumentException(
+                    "Claim token and claim timestamps must not be null"
+            );
+        }
+
+        if (!leaseExpiresAt.isAfter(claimedAt)) {
+            throw new IllegalArgumentException(
+                    "Lease expiration must be after claim time"
+            );
+        }
+
+        this.status = "RUNNING";
+        this.workerId = workerId;
+        this.claimToken = claimToken;
+        this.claimedAt = claimedAt;
+        this.heartbeatAt = claimedAt;
+        this.leaseExpiresAt = leaseExpiresAt;
+        this.attemptCount++;
+    }
+
+    @PrePersist
     protected void onCreate() {
         Instant now = Instant.now();
+
         createdAt = now;
         updatedAt = now;
 
@@ -178,7 +274,7 @@ public class Job {
         }
     }
 
-    @jakarta.persistence.PreUpdate
+    @PreUpdate
     protected void onUpdate() {
         updatedAt = Instant.now();
     }

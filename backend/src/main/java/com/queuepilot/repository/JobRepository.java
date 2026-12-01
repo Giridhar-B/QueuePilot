@@ -1,10 +1,48 @@
+
 package com.queuepilot.repository;
 
 import com.queuepilot.entity.Job;
 
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.jpa.repository.Modifying;
+import org.springframework.data.repository.query.Param;
 
+import java.time.Instant;
+import java.util.List;
 import java.util.UUID;
 
 public interface JobRepository extends JpaRepository<Job, UUID> {
+
+    @Modifying
+    @Query(value = """
+            UPDATE jobs
+            SET status = 'FAILED',
+                last_error = COALESCE(
+                    last_error,
+                    'Maximum attempts exhausted'
+                ),
+                completed_at = :now,
+                updated_at = :now
+            WHERE status IN ('QUEUED', 'RETRY_WAIT')
+              AND attempt_count >= max_attempts
+            """, nativeQuery = true)
+    int failExhaustedJobs(@Param("now") Instant now);
+
+
+    @Query(value = """
+            SELECT *
+            FROM jobs
+            WHERE status IN ('QUEUED', 'RETRY_WAIT')
+              AND available_at <= :now
+              AND (scheduled_for IS NULL OR scheduled_for <= :now)
+              AND attempt_count < max_attempts
+            ORDER BY priority DESC, available_at ASC, created_at ASC
+            LIMIT :batchSize
+            FOR UPDATE SKIP LOCKED
+            """, nativeQuery = true)
+    List<Job> findJobsToClaim(
+            @Param("now") Instant now,
+            @Param("batchSize") int batchSize
+    );
 }
