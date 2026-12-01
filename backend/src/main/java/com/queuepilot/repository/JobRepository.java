@@ -10,9 +10,15 @@ import org.springframework.data.repository.query.Param;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 
 public interface JobRepository extends JpaRepository<Job, UUID> {
+
+    Optional<Job> findByAccount_IdAndIdempotencyKey(
+            UUID accountId,
+            String idempotencyKey
+    );
 
     @Modifying
     @Query(value = """
@@ -28,7 +34,6 @@ public interface JobRepository extends JpaRepository<Job, UUID> {
               AND attempt_count >= max_attempts
             """, nativeQuery = true)
     int failExhaustedJobs(@Param("now") Instant now);
-
 
     @Query(value = """
             SELECT *

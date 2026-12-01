@@ -117,6 +117,28 @@ public class Job {
         this.payload = payload;
     }
 
+    public Job(
+        Account account,
+        String jobType,
+        String status,
+        Map<String, Object> payload,
+        Integer priority,
+        String idempotencyKey,
+        Integer maxAttempts,
+        Integer timeoutSeconds,
+        Instant availableAt
+    ) {
+        this.account = account;
+        this.jobType = jobType;
+        this.status = status;
+        this.payload = payload;
+        this.priority = priority != null ? priority : 2;
+        this.idempotencyKey = idempotencyKey;
+        this.maxAttempts = maxAttempts != null ? maxAttempts : 3;
+        this.timeoutSeconds = timeoutSeconds != null ? timeoutSeconds : 300;
+        this.availableAt = availableAt;
+    }
+
     public UUID getId() {
         return id;
     }
