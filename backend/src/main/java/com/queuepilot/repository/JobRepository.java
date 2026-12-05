@@ -50,4 +50,19 @@ public interface JobRepository extends JpaRepository<Job, UUID> {
             @Param("now") Instant now,
             @Param("batchSize") int batchSize
     );
+
+    @Query(value = """
+            SELECT *
+            FROM jobs
+            WHERE id = :jobId
+              AND status IN ('QUEUED', 'RETRY_WAIT')
+              AND available_at <= :now
+              AND (scheduled_for IS NULL OR scheduled_for <= :now)
+              AND attempt_count < max_attempts
+            FOR UPDATE SKIP LOCKED
+            """, nativeQuery = true)
+    Optional<Job> findJobToClaimById(
+            @Param("jobId") UUID jobId,
+            @Param("now") Instant now
+    );
 }

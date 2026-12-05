@@ -118,4 +118,26 @@ public class OutboxEvent {
             createdAt = Instant.now();
         }
     }
+
+    public void claimForPublishing(
+            String owner,
+            Instant now,
+            Instant leaseExpiry
+    ) {
+        this.leaseOwner = owner;
+        this.lastAttemptAt = now;
+        this.leaseExpiresAt = leaseExpiry;
+        this.publishAttempts++;
+    }
+
+    public void markPublished(Instant publishedAt) {
+        this.publishedAt = publishedAt;
+        this.leaseOwner = null;
+        this.leaseExpiresAt = null;
+        this.lastError = null;
+    }
+
+    public void recordPublishFailure(String error) {
+        this.lastError = error;
+    }    
 }

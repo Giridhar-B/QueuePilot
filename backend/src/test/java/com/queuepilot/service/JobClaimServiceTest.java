@@ -20,6 +20,8 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -127,7 +129,6 @@ class JobClaimServiceTest {
 
         entityManager.flush();
 
-        // Simulate a job that has exhausted all its attempts.
         entityManager.createNativeQuery("""
                 UPDATE jobs
                 SET attempt_count = 3,
@@ -154,7 +155,6 @@ class JobClaimServiceTest {
         assertThat(updatedJob.getStatus()).isEqualTo("FAILED");
         assertThat(updatedJob.getAttemptCount()).isEqualTo(3);
 
-        // Verify last_error directly in the database.
         String lastError = (String) entityManager.createNativeQuery("""
                 SELECT last_error
                 FROM jobs
@@ -165,7 +165,6 @@ class JobClaimServiceTest {
 
         assertThat(lastError).isEqualTo("Maximum attempts exhausted");
 
-        // Verify completed_at directly in the database.
         Object completedAt = entityManager.createNativeQuery("""
                 SELECT completed_at
                 FROM jobs
@@ -216,7 +215,6 @@ class JobClaimServiceTest {
 
         entityManager.flush();
 
-        // LOW = 1, HIGH = 3.
         entityManager.createNativeQuery("""
                 UPDATE jobs
                 SET priority = 1
@@ -233,7 +231,6 @@ class JobClaimServiceTest {
                 .setParameter("jobId", highPriorityJob.getId())
                 .executeUpdate();
 
-        // Make this job eligible only one hour from now.
         entityManager.createNativeQuery("""
                 UPDATE jobs
                 SET scheduled_for = :scheduledTime
@@ -259,7 +256,6 @@ class JobClaimServiceTest {
 
         assertThat(claimedJobs).hasSize(2);
 
-        // HIGH priority should be claimed before LOW priority.
         assertThat(claimedJobs)
                 .extracting(Job::getId)
                 .containsExactly(
@@ -272,5 +268,119 @@ class JobClaimServiceTest {
 
         assertThat(updatedFutureJob.getStatus()).isEqualTo("QUEUED");
         assertThat(updatedFutureJob.getAttemptCount()).isZero();
+    }
+
+    @Test
+    void shouldClaimSpecificEligibleJobAndCreateAttemptHistory() {
+
+        Account account = accountRepository.save(
+                new Account("Specific Job Claim Test Account")
+        );
+
+        Job job = jobRepository.save(
+                new Job(
+                        account,
+                        "EMAIL",
+                        "QUEUED",
+                        Map.of("to", "specific@example.com")
+                )
+        );
+
+        entityManager.flush();
+        entityManager.clear();
+
+        Optional<Job> claimedJobOptional = jobClaimService.claimJobById(
+                job.getId(),
+                "worker-specific",
+                Duration.ofMinutes(5)
+        );
+
+        assertThat(claimedJobOptional).isPresent();
+
+        entityManager.flush();
+        entityManager.clear();
+
+        Job claimedJob = jobRepository.findById(job.getId())
+                .orElseThrow();
+
+        assertThat(claimedJob.getStatus()).isEqualTo("RUNNING");
+        assertThat(claimedJob.getAttemptCount()).isEqualTo(1);
+        assertThat(claimedJob.getWorkerId()).isEqualTo("worker-specific");
+        assertThat(claimedJob.getClaimToken()).isNotNull();
+        assertThat(claimedJob.getLeaseExpiresAt())
+                .isAfter(claimedJob.getClaimedAt());
+
+        List<JobAttempt> attempts = jobAttemptRepository.findAll();
+
+        assertThat(attempts).hasSize(1);
+        assertThat(attempts.get(0).getJob().getId()).isEqualTo(job.getId());
+        assertThat(attempts.get(0).getAttemptNumber()).isEqualTo(1);
+        assertThat(attempts.get(0).getStatus()).isEqualTo("RUNNING");
+        assertThat(attempts.get(0).getClaimToken())
+                .isEqualTo(claimedJob.getClaimToken());
+    }
+
+    @Test
+    void shouldNotClaimJobThatIsAlreadyRunning() {
+
+        Account account = accountRepository.save(
+                new Account("Already Running Job Test Account")
+        );
+
+        Job job = jobRepository.save(
+                new Job(
+                        account,
+                        "EMAIL",
+                        "QUEUED",
+                        Map.of("to", "running@example.com")
+                )
+        );
+
+        entityManager.flush();
+        entityManager.clear();
+
+        Optional<Job> firstClaim = jobClaimService.claimJobById(
+                job.getId(),
+                "worker-first",
+                Duration.ofMinutes(5)
+        );
+
+        assertThat(firstClaim).isPresent();
+
+        entityManager.flush();
+        entityManager.clear();
+
+        Optional<Job> secondClaim = jobClaimService.claimJobById(
+                job.getId(),
+                "worker-second",
+                Duration.ofMinutes(5)
+        );
+
+        assertThat(secondClaim).isEmpty();
+
+        entityManager.flush();
+        entityManager.clear();
+
+        Job persistedJob = jobRepository.findById(job.getId())
+                .orElseThrow();
+
+        assertThat(persistedJob.getStatus()).isEqualTo("RUNNING");
+        assertThat(persistedJob.getAttemptCount()).isEqualTo(1);
+        assertThat(persistedJob.getWorkerId()).isEqualTo("worker-first");
+
+        assertThat(jobAttemptRepository.findAll()).hasSize(1);
+    }
+
+    @Test
+    void shouldReturnEmptyWhenSpecificJobDoesNotExist() {
+
+        Optional<Job> result = jobClaimService.claimJobById(
+                UUID.randomUUID(),
+                "worker-missing",
+                Duration.ofMinutes(5)
+        );
+
+        assertThat(result).isEmpty();
+        assertThat(jobAttemptRepository.findAll()).isEmpty();
     }
 }

@@ -18,6 +18,24 @@ services:
       retries: 10
     restart: unless-stopped
 
+  postgres-test:
+    image: postgres:17-alpine
+    container_name: queuepilot-postgres-test
+    environment:
+      POSTGRES_DB: queuepilot_test
+      POSTGRES_USER: queuepilot
+      POSTGRES_PASSWORD: queuepilot_test_password
+    ports:
+      - "${POSTGRES_TEST_PORT:-5434}:5432"
+    volumes:
+      - postgres_test_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U queuepilot -d queuepilot_test"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
   redis:
     image: redis:7-alpine
     container_name: queuepilot-redis
@@ -34,4 +52,5 @@ services:
 
 volumes:
   postgres_data:
+  postgres_test_data:
   redis_data:
