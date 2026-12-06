@@ -1,0 +1,140 @@
+
+package com.queuepilot.entity;
+
+import org.junit.jupiter.api.Test;
+
+import java.time.Instant;
+import java.util.Map;
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class JobTest {
+
+    private Job createJob(int maxAttempts) {
+        Account account = new Account("Job Lifecycle Test Account");
+
+        return new Job(
+                account,
+                "EMAIL",
+                "QUEUED",
+                Map.of("to", "test@example.com"),
+                2,
+                null,
+                maxAttempts,
+                300,
+                Instant.now()
+        );
+    }
+
+    private UUID claimJob(Job job) {
+        UUID claimToken = UUID.randomUUID();
+        Instant claimedAt = Instant.now();
+
+        job.claim(
+                "worker-test",
+                claimToken,
+                claimedAt,
+                claimedAt.plusSeconds(300)
+        );
+
+        return claimToken;
+    }
+
+    @Test
+    void shouldMarkRunningJobAsSucceeded() {
+        Job job = createJob(3);
+        UUID claimToken = claimJob(job);
+
+        Instant completedAt = Instant.now();
+        Map<String, Object> result = Map.of("message", "Email sent");
+
+        job.markSucceeded(claimToken, result, completedAt);
+
+        assertThat(job.getStatus()).isEqualTo("SUCCEEDED");
+        assertThat(job.getResult()).isEqualTo(result);
+        assertThat(job.getLastError()).isNull();
+        assertThat(job.getCompletedAt()).isEqualTo(completedAt);
+        assertThat(job.getWorkerId()).isNull();
+        assertThat(job.getClaimToken()).isNull();
+        assertThat(job.getLeaseExpiresAt()).isNull();
+    }
+
+    @Test
+    void shouldMoveFailedJobToRetryWaitWhenAttemptsRemain() {
+        Job job = createJob(3);
+        UUID claimToken = claimJob(job);
+
+        Instant failedAt = Instant.now();
+        Instant retryAt = failedAt.plusSeconds(30);
+
+        job.markFailed(
+                claimToken,
+                "Temporary email provider failure",
+                failedAt,
+                retryAt
+        );
+
+        assertThat(job.getStatus()).isEqualTo("RETRY_WAIT");
+        assertThat(job.getLastError())
+                .isEqualTo("Temporary email provider failure");
+        assertThat(job.getAvailableAt()).isEqualTo(retryAt);
+        assertThat(job.getCompletedAt()).isNull();
+        assertThat(job.getWorkerId()).isNull();
+        assertThat(job.getClaimToken()).isNull();
+    }
+
+    @Test
+    void shouldMarkJobPermanentlyFailedWhenAttemptsAreExhausted() {
+        Job job = createJob(1);
+        UUID claimToken = claimJob(job);
+
+        Instant failedAt = Instant.now();
+
+        job.markFailed(
+                claimToken,
+                "Email provider unavailable",
+                failedAt,
+                null
+        );
+
+        assertThat(job.getStatus()).isEqualTo("FAILED");
+        assertThat(job.getLastError())
+                .isEqualTo("Email provider unavailable");
+        assertThat(job.getCompletedAt()).isEqualTo(failedAt);
+        assertThat(job.getWorkerId()).isNull();
+        assertThat(job.getClaimToken()).isNull();
+    }
+
+    @Test
+    void shouldRejectCompletionWithIncorrectClaimToken() {
+        Job job = createJob(3);
+        claimJob(job);
+
+        assertThatThrownBy(() ->
+                job.markSucceeded(
+                        UUID.randomUUID(),
+                        Map.of("message", "Email sent"),
+                        Instant.now()
+                )
+        )
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("Claim token does not match the active job claim");
+    }
+
+    @Test
+    void shouldRejectCompletionWhenJobIsNotRunning() {
+        Job job = createJob(3);
+
+        assertThatThrownBy(() ->
+                job.markSucceeded(
+                        UUID.randomUUID(),
+                        Map.of("message", "Email sent"),
+                        Instant.now()
+                )
+        )
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("Only running jobs can complete execution");
+    }
+}

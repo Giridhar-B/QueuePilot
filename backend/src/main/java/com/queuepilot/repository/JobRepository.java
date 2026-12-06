@@ -5,8 +5,8 @@ import com.queuepilot.entity.Job;
 
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Query;
-import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.repository.query.Param;
+import org.springframework.data.jpa.repository.Modifying;
 
 import java.time.Instant;
 import java.util.List;
@@ -65,4 +65,26 @@ public interface JobRepository extends JpaRepository<Job, UUID> {
             @Param("jobId") UUID jobId,
             @Param("now") Instant now
     );
+
+    @Query(value = """
+            SELECT *
+            FROM jobs
+            WHERE status = 'RUNNING'
+              AND lease_expires_at <= :now
+            ORDER BY lease_expires_at ASC
+            LIMIT :batchSize
+            FOR UPDATE SKIP LOCKED
+            """, nativeQuery = true)
+    List<Job> findExpiredRunningJobs(
+            @Param("now") Instant now,
+            @Param("batchSize") int batchSize
+    );
+
+    @Query(value = """
+            SELECT *
+            FROM jobs
+            WHERE id = :jobId
+            FOR UPDATE
+            """, nativeQuery = true)
+    Optional<Job> findByIdForUpdate(@Param("jobId") UUID jobId);
 }

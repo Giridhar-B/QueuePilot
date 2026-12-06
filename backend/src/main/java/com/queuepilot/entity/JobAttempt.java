@@ -1,3 +1,4 @@
+
 package com.queuepilot.entity;
 
 import jakarta.persistence.Column;
@@ -13,6 +14,7 @@ import jakarta.persistence.Table;
 import org.hibernate.annotations.JdbcTypeCode;
 import org.hibernate.type.SqlTypes;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Map;
 import java.util.UUID;
@@ -83,6 +85,98 @@ public class JobAttempt {
         if (startedAt == null) {
             startedAt = Instant.now();
         }
+    }
+
+    public void markSucceeded(Instant completedAt) {
+        validateRunningAttempt();
+        validateCompletionTime(completedAt);
+
+        this.status = "SUCCEEDED";
+        this.finishedAt = completedAt;
+        this.durationMs = calculateDuration(completedAt);
+
+        this.errorMessage = null;
+        this.errorType = null;
+        this.errorDetails = null;
+    }
+
+    public void markFailed(
+            String errorMessage,
+            String errorType,
+            Map<String, Object> errorDetails,
+            Instant failedAt
+    ) {
+        validateRunningAttempt();
+        validateCompletionTime(failedAt);
+
+        if (errorMessage == null || errorMessage.isBlank()) {
+            throw new IllegalArgumentException(
+                    "Error message must not be blank"
+            );
+        }
+
+        this.status = "FAILED";
+        this.finishedAt = failedAt;
+        this.durationMs = calculateDuration(failedAt);
+
+        this.errorMessage = errorMessage;
+        this.errorType = errorType;
+        this.errorDetails = errorDetails;
+    }
+
+    public void markTimedOut(
+            String errorMessage,
+            Map<String, Object> errorDetails,
+            Instant timedOutAt
+    ) {
+        validateRunningAttempt();
+        validateCompletionTime(timedOutAt);
+
+        if (errorMessage == null || errorMessage.isBlank()) {
+            throw new IllegalArgumentException(
+                    "Timeout message must not be blank"
+            );
+        }
+
+        this.status = "TIMED_OUT";
+        this.finishedAt = timedOutAt;
+        this.durationMs = calculateDuration(timedOutAt);
+
+        this.errorMessage = errorMessage;
+        this.errorType = "JobLeaseExpiredException";
+        this.errorDetails = errorDetails;
+    }
+
+    private void validateRunningAttempt() {
+        if (!"RUNNING".equals(this.status)) {
+            throw new IllegalStateException(
+                    "Only running attempts can be completed"
+            );
+        }
+    }
+
+    private void validateCompletionTime(Instant completionTime) {
+        if (completionTime == null) {
+            throw new IllegalArgumentException(
+                    "Completion time must not be null"
+            );
+        }
+
+        if (startedAt != null && completionTime.isBefore(startedAt)) {
+            throw new IllegalArgumentException(
+                    "Completion time cannot be before start time"
+            );
+        }
+    }
+
+    private long calculateDuration(Instant completionTime) {
+        if (startedAt == null) {
+            throw new IllegalStateException(
+                    "Attempt start time has not been initialized"
+            );
+        }
+
+        return Duration.between(startedAt, completionTime).toMillis();
     }
 
     public UUID getId() {

@@ -1,3 +1,4 @@
+
 package com.queuepilot.entity;
 
 import jakarta.persistence.Column;
@@ -40,6 +41,9 @@ public class OutboxEvent {
     @Column(name = "created_at", nullable = false, updatable = false)
     private Instant createdAt;
 
+    @Column(name = "available_at", nullable = false)
+    private Instant availableAt;
+
     @Column(name = "published_at")
     private Instant publishedAt;
 
@@ -62,10 +66,24 @@ public class OutboxEvent {
         // Required by JPA
     }
 
-    public OutboxEvent(Job job, String eventType, Map<String, Object> payload) {
+    public OutboxEvent(
+            Job job,
+            String eventType,
+            Map<String, Object> payload
+    ) {
+        this(job, eventType, payload, Instant.now());
+    }
+
+    public OutboxEvent(
+            Job job,
+            String eventType,
+            Map<String, Object> payload,
+            Instant availableAt
+    ) {
         this.job = job;
         this.eventType = eventType;
         this.payload = payload;
+        this.availableAt = availableAt;
     }
 
     public UUID getId() {
@@ -86,6 +104,10 @@ public class OutboxEvent {
 
     public Instant getCreatedAt() {
         return createdAt;
+    }
+
+    public Instant getAvailableAt() {
+        return availableAt;
     }
 
     public Instant getPublishedAt() {
@@ -117,6 +139,10 @@ public class OutboxEvent {
         if (createdAt == null) {
             createdAt = Instant.now();
         }
+
+        if (availableAt == null) {
+            availableAt = createdAt;
+        }
     }
 
     public void claimForPublishing(
@@ -139,5 +165,5 @@ public class OutboxEvent {
 
     public void recordPublishFailure(String error) {
         this.lastError = error;
-    }    
+    }
 }

@@ -14,7 +14,6 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
 
-import java.time.Instant;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
@@ -49,8 +48,10 @@ public class JobSubmissionService {
                 ));
 
         int priority = resolvePriority(request.priority());
+
         int maxAttempts = request.maxAttempts() != null
                 ? request.maxAttempts() : 3;
+
         int timeoutSeconds = request.timeoutSeconds() != null
                 ? request.timeoutSeconds() : 300;
 
@@ -65,7 +66,10 @@ public class JobSubmissionService {
             if (existingJob != null) {
                 boolean equivalent =
                         existingJob.getJobType().equals(request.type())
-                        && Objects.equals(existingJob.getPayload(), request.payload())
+                        && Objects.equals(
+                                existingJob.getPayload(),
+                                request.payload()
+                        )
                         && existingJob.getPriority() == priority
                         && existingJob.getMaxAttempts() == maxAttempts
                         && existingJob.getTimeoutSeconds() == timeoutSeconds
@@ -106,7 +110,8 @@ public class JobSubmissionService {
                 Map.of(
                         "jobId", job.getId().toString(),
                         "jobType", job.getJobType()
-                )
+                ),
+                job.getAvailableAt()
         );
 
         outboxEventRepository.save(event);

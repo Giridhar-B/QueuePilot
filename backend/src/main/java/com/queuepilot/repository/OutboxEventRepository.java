@@ -13,17 +13,19 @@ import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
 
-public interface OutboxEventRepository extends JpaRepository<OutboxEvent, UUID> {
+public interface OutboxEventRepository
+        extends JpaRepository<OutboxEvent, UUID> {
 
     @Query(value = """
             SELECT *
             FROM outbox_events
             WHERE published_at IS NULL
+              AND available_at <= :now
               AND (
                   lease_expires_at IS NULL
                   OR lease_expires_at <= :now
               )
-            ORDER BY created_at ASC
+            ORDER BY available_at ASC, created_at ASC
             LIMIT :batchSize
             FOR UPDATE SKIP LOCKED
             """, nativeQuery = true)

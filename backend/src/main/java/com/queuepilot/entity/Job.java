@@ -118,15 +118,15 @@ public class Job {
     }
 
     public Job(
-        Account account,
-        String jobType,
-        String status,
-        Map<String, Object> payload,
-        Integer priority,
-        String idempotencyKey,
-        Integer maxAttempts,
-        Integer timeoutSeconds,
-        Instant availableAt
+            Account account,
+            String jobType,
+            String status,
+            Map<String, Object> payload,
+            Integer priority,
+            String idempotencyKey,
+            Integer maxAttempts,
+            Integer timeoutSeconds,
+            Instant availableAt
     ) {
         this.account = account;
         this.jobType = jobType;
@@ -259,10 +259,6 @@ public class Job {
             );
         }
 
-        if (claimToken == null) {
-            // The incoming token is validated below.
-        }
-
         if (claimToken == null || claimedAt == null || leaseExpiresAt == null) {
             throw new IllegalArgumentException(
                     "Claim token and claim timestamps must not be null"
@@ -282,6 +278,92 @@ public class Job {
         this.heartbeatAt = claimedAt;
         this.leaseExpiresAt = leaseExpiresAt;
         this.attemptCount++;
+        this.completedAt = null;
+    }
+
+    public void markSucceeded(
+            UUID expectedClaimToken,
+            Map<String, Object> result,
+            Instant completedAt
+    ) {
+        validateActiveClaim(expectedClaimToken);
+
+        if (completedAt == null) {
+            throw new IllegalArgumentException(
+                    "Completion time must not be null"
+            );
+        }
+
+        this.status = "SUCCEEDED";
+        this.result = result;
+        this.lastError = null;
+        this.completedAt = completedAt;
+
+        clearClaim();
+    }
+
+    public void markFailed(
+            UUID expectedClaimToken,
+            String error,
+            Instant failedAt,
+            Instant retryAt
+    ) {
+        validateActiveClaim(expectedClaimToken);
+
+        if (failedAt == null) {
+            throw new IllegalArgumentException(
+                    "Failure time must not be null"
+            );
+        }
+
+        if (error == null || error.isBlank()) {
+            throw new IllegalArgumentException(
+                    "Failure reason must not be blank"
+            );
+        }
+
+        this.lastError = error;
+        this.result = null;
+
+        if (attemptCount < maxAttempts && retryAt != null) {
+            if (!retryAt.isAfter(failedAt)) {
+                throw new IllegalArgumentException(
+                        "Retry time must be after failure time"
+                );
+            }
+
+            this.status = "RETRY_WAIT";
+            this.availableAt = retryAt;
+            this.completedAt = null;
+        } else {
+            this.status = "FAILED";
+            this.completedAt = failedAt;
+        }
+
+        clearClaim();
+    }
+
+    private void validateActiveClaim(UUID expectedClaimToken) {
+        if (!"RUNNING".equals(status)) {
+            throw new IllegalStateException(
+                    "Only running jobs can complete execution"
+            );
+        }
+
+        if (expectedClaimToken == null
+                || !expectedClaimToken.equals(claimToken)) {
+            throw new IllegalStateException(
+                    "Claim token does not match the active job claim"
+            );
+        }
+    }
+
+    private void clearClaim() {
+        this.workerId = null;
+        this.claimToken = null;
+        this.claimedAt = null;
+        this.leaseExpiresAt = null;
+        this.heartbeatAt = null;
     }
 
     @PrePersist
