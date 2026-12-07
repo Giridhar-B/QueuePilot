@@ -105,7 +105,7 @@ public class JobLeaseRecoveryService {
                 recoveredAt
         );
 
-        // Move the job to RETRY_WAIT or FAILED.
+        // Move the job to RETRY_WAIT or DEAD.
         job.markFailed(
                 claimToken,
                 errorMessage,

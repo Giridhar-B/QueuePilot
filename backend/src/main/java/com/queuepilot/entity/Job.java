@@ -281,6 +281,44 @@ public class Job {
         this.completedAt = null;
     }
 
+    public void renewLease(
+            UUID expectedClaimToken,
+            Instant heartbeatAt,
+            Instant newLeaseExpiresAt
+    ) {
+        validateActiveClaim(expectedClaimToken);
+
+        if (heartbeatAt == null || newLeaseExpiresAt == null) {
+            throw new IllegalArgumentException(
+                    "Heartbeat and lease expiration timestamps must not be null"
+            );
+        }
+
+        if (!newLeaseExpiresAt.isAfter(heartbeatAt)) {
+            throw new IllegalArgumentException(
+                    "Lease expiration must be after heartbeat time"
+            );
+        }
+
+        if (leaseExpiresAt == null || !leaseExpiresAt.isAfter(heartbeatAt)) {
+            throw new IllegalStateException(
+                    "Cannot renew an expired lease"
+            );
+        }
+
+        if (!newLeaseExpiresAt.isAfter(leaseExpiresAt)) {
+            throw new IllegalArgumentException(
+                    "New lease expiration must extend the current lease"
+            );
+        }
+
+        this.heartbeatAt = heartbeatAt;
+        this.leaseExpiresAt = newLeaseExpiresAt;
+    }    
+
+
+
+
     public void markSucceeded(
             UUID expectedClaimToken,
             Map<String, Object> result,
@@ -336,7 +374,7 @@ public class Job {
             this.availableAt = retryAt;
             this.completedAt = null;
         } else {
-            this.status = "FAILED";
+            this.status = "DEAD";
             this.completedAt = failedAt;
         }
 

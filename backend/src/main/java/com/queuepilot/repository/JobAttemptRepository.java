@@ -14,4 +14,9 @@ public interface JobAttemptRepository extends JpaRepository<JobAttempt, UUID> {
             UUID jobId,
             UUID claimToken
     );
+
+    Optional<JobAttempt> findFirstByJob_IdOrderByAttemptNumberDesc(
+            UUID jobId
+    );
+    
 }

@@ -1,4 +1,3 @@
-
 package com.queuepilot.security;
 
 import com.queuepilot.entity.ApiKey;
@@ -26,7 +25,7 @@ public class ApiKeyValidationService {
     }
 
     @Transactional(readOnly = true)
-    public UUID validate(String rawApiKey) {
+    public ValidatedApiKey validateWithIdentity(String rawApiKey) {
 
         String keyHash = apiKeyService.hashApiKey(rawApiKey);
 
@@ -45,6 +44,15 @@ public class ApiKeyValidationService {
             throw new IllegalArgumentException("Invalid API key");
         }
 
-        return apiKey.getAccount().getId();
+        return new ValidatedApiKey(
+                apiKey.getAccount().getId(),
+                keyHash
+        );
+    }
+
+    // Retain the original method for compatibility with existing callers.
+    @Transactional(readOnly = true)
+    public UUID validate(String rawApiKey) {
+        return validateWithIdentity(rawApiKey).accountId();
     }
 }

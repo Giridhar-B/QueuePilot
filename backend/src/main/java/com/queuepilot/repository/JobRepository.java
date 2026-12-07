@@ -3,6 +3,8 @@ package com.queuepilot.repository;
 
 import com.queuepilot.entity.Job;
 
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
@@ -20,10 +22,29 @@ public interface JobRepository extends JpaRepository<Job, UUID> {
             String idempotencyKey
     );
 
+    // Account-scoped job retrieval
+    Optional<Job> findByAccount_IdAndId(
+            UUID accountId,
+            UUID jobId
+    );
+
+    // Account-scoped paginated job listing
+    Page<Job> findByAccount_Id(
+            UUID accountId,
+            Pageable pageable
+    );
+
+    // Account-scoped paginated job listing filtered by status
+    Page<Job> findByAccount_IdAndStatus(
+            UUID accountId,
+            String status,
+            Pageable pageable
+    );
+
     @Modifying
     @Query(value = """
             UPDATE jobs
-            SET status = 'FAILED',
+            SET status = 'DEAD',
                 last_error = COALESCE(
                     last_error,
                     'Maximum attempts exhausted'

@@ -9,6 +9,7 @@ import com.queuepilot.repository.JobRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.SmartLifecycle;
 import org.springframework.data.redis.connection.stream.Consumer;
 import org.springframework.data.redis.connection.stream.MapRecord;
 import org.springframework.data.redis.connection.stream.ReadOffset;
@@ -23,9 +24,11 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 @Component
-public class JobMessageConsumer {
+public class JobMessageConsumer implements SmartLifecycle {
 
     private static final Logger log =
             LoggerFactory.getLogger(JobMessageConsumer.class);
@@ -42,6 +45,16 @@ public class JobMessageConsumer {
     private final int batchSize;
     private final long blockTimeoutMs;
     private final long pendingIdleMs;
+
+    @Value("${queuepilot.worker.shutdown-timeout:PT10M}")
+    private Duration shutdownTimeout = Duration.ofMinutes(10);
+
+    private final AtomicBoolean shutdownRequested = new AtomicBoolean(false);
+    private final AtomicBoolean pollInProgress = new AtomicBoolean(false);
+
+    private final Object pollMonitor = new Object();
+
+    private volatile boolean running;
 
     public JobMessageConsumer(
             StringRedisTemplate redisTemplate,
@@ -76,19 +89,135 @@ public class JobMessageConsumer {
         this.pendingIdleMs = pendingIdleMs;
     }
 
-    @Scheduled(
-            fixedDelayString = "${queuepilot.worker.poll-interval-ms:1000}"
-    )
-    public void poll() {
+    @Override
+    public void start() {
         if (!workerEnabled) {
             return;
         }
 
+        shutdownRequested.set(false);
+        running = true;
+
+        log.info("Redis worker {} started", workerId);
+    }
+
+    @Override
+    public void stop() {
+        stop(null);
+    }
+
+    @Override
+    public void stop(Runnable callback) {
+        shutdownRequested.set(true);
+        running = false;
+
+        log.info(
+                "Redis worker {} shutting down; waiting for active polling to finish",
+                workerId
+        );
+
         try {
+            awaitActivePoll();
+        } finally {
+            log.info("Redis worker {} stopped", workerId);
+
+            if (callback != null) {
+                callback.run();
+            }
+        }
+    }
+
+    private void awaitActivePoll() {
+        if (!pollInProgress.get()) {
+            return;
+        }
+
+        long timeoutNanos = shutdownTimeout.toNanos();
+        long deadline = System.nanoTime() + timeoutNanos;
+
+        synchronized (pollMonitor) {
+            while (pollInProgress.get()) {
+                long remainingNanos = deadline - System.nanoTime();
+
+                if (remainingNanos <= 0) {
+                    log.warn(
+                            "Worker {} shutdown drain timed out after {}. "
+                                    + "The active poll was not interrupted.",
+                            workerId,
+                            shutdownTimeout
+                    );
+                    return;
+                }
+
+                try {
+                    TimeUnit.NANOSECONDS.timedWait(
+                            pollMonitor,
+                            remainingNanos
+                    );
+                } catch (InterruptedException exception) {
+                    Thread.currentThread().interrupt();
+
+                    log.warn(
+                            "Interrupted while waiting for worker {} to drain",
+                            workerId
+                    );
+                    return;
+                }
+            }
+        }
+    }
+
+    @Override
+    public boolean isRunning() {
+        return running;
+    }
+
+    @Override
+    public boolean isAutoStartup() {
+        return workerEnabled;
+    }
+
+    @Override
+    public int getPhase() {
+        // Stop this lifecycle component before lower-phase components.
+        return Integer.MAX_VALUE;
+    }
+
+    @Scheduled(
+            fixedDelayString = "${queuepilot.worker.poll-interval-ms:1000}"
+    )
+    public void poll() {
+        if (!workerEnabled || shutdownRequested.get()) {
+            return;
+        }
+
+        // Prevent overlapping poll executions.
+        if (!pollInProgress.compareAndSet(false, true)) {
+            return;
+        }
+
+        try {
+            // Shutdown may have started between the initial check and CAS.
+            if (shutdownRequested.get()) {
+                return;
+            }
+
             recoverPendingMessages();
+
+            if (shutdownRequested.get()) {
+                return;
+            }
+
             consumeNewMessages();
+
         } catch (Exception exception) {
             log.error("Redis worker polling failed", exception);
+        } finally {
+            pollInProgress.set(false);
+
+            synchronized (pollMonitor) {
+                pollMonitor.notifyAll();
+            }
         }
     }
 
@@ -110,6 +239,11 @@ public class JobMessageConsumer {
         }
 
         for (MapRecord<String, Object, Object> record : records) {
+            // Leave the remaining fetched messages pending during shutdown.
+            if (shutdownRequested.get()) {
+                break;
+            }
+
             processRecord(record);
         }
     }
@@ -128,6 +262,10 @@ public class JobMessageConsumer {
         }
 
         for (var message : pending) {
+            if (shutdownRequested.get()) {
+                return;
+            }
+
             var claimedRecords = redisTemplate.opsForStream().claim(
                     streamKey,
                     consumerGroup,
@@ -141,6 +279,10 @@ public class JobMessageConsumer {
             }
 
             for (MapRecord<String, Object, Object> record : claimedRecords) {
+                if (shutdownRequested.get()) {
+                    return;
+                }
+
                 processRecord(record);
             }
         }
@@ -222,14 +364,13 @@ public class JobMessageConsumer {
                 .map(job -> {
                     String status = job.getStatus();
 
-                    // The job no longer requires this notification.
                     if ("SUCCEEDED".equals(status)
                             || "FAILED".equals(status)
+                            || "DEAD".equals(status)
                             || "CANCELLED".equals(status)) {
                         return true;
                     }
 
-                    // Another worker has already claimed the job.
                     if ("RUNNING".equals(status)) {
                         Instant leaseExpiresAt = job.getLeaseExpiresAt();
 
@@ -237,16 +378,12 @@ public class JobMessageConsumer {
                                 && leaseExpiresAt.isAfter(Instant.now());
                     }
 
-                    // Failure and retry scheduling were persisted together.
-                    // The outbox contains the separate retry notification.
                     if ("RETRY_WAIT".equals(status)) {
                         return true;
                     }
 
-                    // QUEUED or any unexpected state: do not discard the message.
                     return false;
                 })
-                // The job was deleted or no longer exists; discard its orphan event.
                 .orElse(true);
     }
 

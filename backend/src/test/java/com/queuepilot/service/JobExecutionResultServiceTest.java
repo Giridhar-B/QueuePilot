@@ -200,7 +200,7 @@ class JobExecutionResultServiceTest {
     }
 
     @Test
-    void shouldMarkJobPermanentlyFailedWhenAttemptsAreExhausted() {
+    void shouldMarkJobDeadWhenAttemptsAreExhausted() {
 
         UUID claimToken = UUID.randomUUID();
 
@@ -221,7 +221,7 @@ class JobExecutionResultServiceTest {
                 .orElseThrow();
 
         assertThat(updatedJob.getStatus())
-                .isEqualTo("FAILED");
+                .isEqualTo("DEAD");
 
         assertThat(updatedJob.getCompletedAt())
                 .isNotNull();
@@ -260,7 +260,7 @@ class JobExecutionResultServiceTest {
                         .orElseThrow();
 
         assertThat(updatedJob.getStatus())
-                .isEqualTo("FAILED");
+                .isEqualTo("DEAD");
 
         assertThat(updatedJob.getCompletedAt())
                 .isNotNull();

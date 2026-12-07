@@ -108,7 +108,7 @@ class JobClaimServiceTest {
     }
 
     @Test
-    void shouldFailJobsThatHaveExhaustedAttempts() {
+    void shouldMarkJobsAsDeadWhenAttemptsAreExhausted() {
 
         Account account = accountRepository.save(
                 new Account("Exhausted Job Test Account")
@@ -152,7 +152,7 @@ class JobClaimServiceTest {
         Job updatedJob = jobRepository.findById(job.getId())
                 .orElseThrow();
 
-        assertThat(updatedJob.getStatus()).isEqualTo("FAILED");
+        assertThat(updatedJob.getStatus()).isEqualTo("DEAD");
         assertThat(updatedJob.getAttemptCount()).isEqualTo(3);
 
         String lastError = (String) entityManager.createNativeQuery("""

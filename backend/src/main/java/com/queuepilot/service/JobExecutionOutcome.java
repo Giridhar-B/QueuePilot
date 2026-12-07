@@ -7,5 +7,7 @@ public enum JobExecutionOutcome {
 
     FAILED,
 
-    NOT_CLAIMED
+    NOT_CLAIMED,
+
+    LEASE_LOST
 }

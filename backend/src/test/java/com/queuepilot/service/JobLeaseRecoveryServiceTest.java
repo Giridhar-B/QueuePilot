@@ -175,7 +175,7 @@ class JobLeaseRecoveryServiceTest {
     }
 
     @Test
-    void shouldMarkJobFailedWhenAttemptsAreExhausted() {
+    void shouldMarkJobDeadWhenAttemptsAreExhausted() {
 
         JobAttempt attempt = createExpiredRunningAttempt(1, 1);
 
@@ -195,7 +195,7 @@ class JobLeaseRecoveryServiceTest {
         assertThat(recoveredCount).isEqualTo(1);
 
         assertThat(updatedJob.getStatus())
-                .isEqualTo("FAILED");
+                .isEqualTo("DEAD");
 
         assertThat(updatedJob.getCompletedAt())
                 .isNotNull();

@@ -86,7 +86,7 @@ class JobTest {
     }
 
     @Test
-    void shouldMarkJobPermanentlyFailedWhenAttemptsAreExhausted() {
+    void shouldMarkJobDeadWhenAttemptsAreExhausted() {
         Job job = createJob(1);
         UUID claimToken = claimJob(job);
 
@@ -99,7 +99,7 @@ class JobTest {
                 null
         );
 
-        assertThat(job.getStatus()).isEqualTo("FAILED");
+        assertThat(job.getStatus()).isEqualTo("DEAD");
         assertThat(job.getLastError())
                 .isEqualTo("Email provider unavailable");
         assertThat(job.getCompletedAt()).isEqualTo(failedAt);
@@ -139,7 +139,7 @@ class JobTest {
     }
 
     @Test
-        void shouldRejectStaleWorkerCompletionAfterLeaseRecovery() {
+    void shouldRejectStaleWorkerCompletionAfterLeaseRecovery() {
         Job job = createJob(3);
         UUID originalClaimToken = claimJob(job);
 
@@ -166,7 +166,66 @@ class JobTest {
 
         assertThat(job.getStatus()).isEqualTo("RETRY_WAIT");
         assertThat(job.getClaimToken()).isNull();
+    }
+
+    
+    @Test
+        void shouldRenewActiveJobLease() {
+        Job job = createJob(3);
+        UUID claimToken = claimJob(job);
+
+        Instant heartbeatAt = Instant.now().plusSeconds(10);
+        Instant newLeaseExpiresAt = heartbeatAt.plusSeconds(300);
+
+        job.renewLease(
+                claimToken,
+                heartbeatAt,
+                newLeaseExpiresAt
+        );
+
+        assertThat(job.getHeartbeatAt()).isEqualTo(heartbeatAt);
+        assertThat(job.getLeaseExpiresAt()).isEqualTo(newLeaseExpiresAt);
+        assertThat(job.getStatus()).isEqualTo("RUNNING");
+        assertThat(job.getClaimToken()).isEqualTo(claimToken);
         }
 
+        @Test
+        void shouldRejectLeaseRenewalWithIncorrectClaimToken() {
+        Job job = createJob(3);
+        claimJob(job);
 
+        Instant heartbeatAt = Instant.now();
+
+        assertThatThrownBy(() ->
+                job.renewLease(
+                        UUID.randomUUID(),
+                        heartbeatAt,
+                        heartbeatAt.plusSeconds(300)
+                )
+        )
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage(
+                        "Claim token does not match the active job claim"
+                );
+        }
+
+        @Test
+        void shouldRejectLeaseRenewalAfterExpiration() {
+        Job job = createJob(3);
+        UUID claimToken = claimJob(job);
+
+        Instant expiredAt = job.getLeaseExpiresAt().plusSeconds(1);
+
+        assertThatThrownBy(() ->
+                job.renewLease(
+                        claimToken,
+                        expiredAt,
+                        expiredAt.plusSeconds(300)
+                )
+        )
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("Cannot renew an expired lease");
+        }
+
+    
 }
