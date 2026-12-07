@@ -1,353 +1,470 @@
-# QueuePilot – Database Design
+# Database Design
 
 ## 1. Overview
 
-QueuePilot uses PostgreSQL as its primary relational database and source of truth.
-
-The database stores client accounts, API credentials, jobs, execution attempts, schedules, and transactional outbox events.
-
-The schema is designed to support:
-
-- Durable job storage
-- Multi-account ownership and isolation
-- Job execution history
-- Retry management
-- Idempotent job submission
-- Persistent scheduling
-- Reliable queue publication
-- Worker coordination and crash recovery
-- Job cancellation
-- Execution monitoring
-
-PostgreSQL maintains the authoritative state of every job. Redis Streams is used only as the message transport layer.
-
-## 2. Database Tables
-
-### 2.1 accounts
-
-Stores client accounts using QueuePilot.
-
-| Column | Type | Constraints | Description |
-|---|---|---|---|
-| id | UUID | Primary Key | Unique account identifier |
-| name | VARCHAR(150) | NOT NULL | Account name |
-| created_at | TIMESTAMPTZ | NOT NULL | Account creation time |
-| updated_at | TIMESTAMPTZ | NOT NULL | Last update time |
-
-### 2.2 api_keys
-
-Stores API credentials associated with client accounts.
-
-| Column | Type | Constraints | Description |
-|---|---|---|---|
-| id | UUID | Primary Key | API key identifier |
-| account_id | UUID | Foreign Key, NOT NULL | Associated account |
-| name | VARCHAR(100) | NOT NULL | API key name |
-| key_prefix | VARCHAR(20) | NOT NULL | Non-secret identification prefix |
-| key_hash | VARCHAR(255) | NOT NULL, UNIQUE | Cryptographic hash of API key |
-| expires_at | TIMESTAMPTZ | NULL | Optional expiration |
-| revoked_at | TIMESTAMPTZ | NULL | Revocation time |
-| created_at | TIMESTAMPTZ | NOT NULL | Creation time |
-
-Raw API keys are displayed only when generated and are never stored in the database.
-
-API keys are generated using a cryptographically secure random generator. Their hashes are used for authentication.
-
-### 2.3 jobs
-
-Stores submitted background jobs and their current execution state.
-
-| Column | Type | Constraints | Description |
-|---|---|---|---|
-| id | UUID | Primary Key | Unique job identifier |
-| account_id | UUID | Foreign Key, NOT NULL | Job owner |
-| schedule_id | UUID | Nullable Foreign Key | Source schedule, if applicable |
-| job_type | VARCHAR(100) | NOT NULL | Handler type |
-| status | VARCHAR(30) | NOT NULL | Current job status |
-| priority | INTEGER | NOT NULL | Execution priority |
-| payload | JSONB | NOT NULL | Job input data |
-| idempotency_key | VARCHAR(255) | NULL | Client submission idempotency key |
-| attempt_count | INTEGER | NOT NULL, DEFAULT 0 | Number of started attempts |
-| max_attempts | INTEGER | NOT NULL | Maximum allowed attempts |
-| available_at | TIMESTAMPTZ | NOT NULL | Earliest eligible execution time |
-| scheduled_for | TIMESTAMPTZ | NULL | Intended execution time for a scheduled job |
-| timeout_seconds | INTEGER | NOT NULL | Maximum execution duration |
-| worker_id | VARCHAR(150) | NULL | Current worker identifier |
-| claim_token | UUID | NULL | Unique identifier for the current execution claim |
-| claimed_at | TIMESTAMPTZ | NULL | Time at which the job was claimed |
-| lease_expires_at | TIMESTAMPTZ | NULL | Execution lease expiration |
-| heartbeat_at | TIMESTAMPTZ | NULL | Last worker heartbeat |
-| cancel_requested_at | TIMESTAMPTZ | NULL | Cancellation request timestamp |
-| result | JSONB | NULL | Successful execution result |
-| last_error | TEXT | NULL | Latest failure information |
-| created_at | TIMESTAMPTZ | NOT NULL | Submission time |
-| updated_at | TIMESTAMPTZ | NOT NULL | Last update time |
-| completed_at | TIMESTAMPTZ | NULL | Final completion time |
-
-Important rules:
-
-- Idempotency keys are unique within an account when provided.
-- `attempt_count` increments only when an execution attempt is successfully created.
-- `claim_token` identifies the current execution claim and prevents stale workers from updating a job after another worker has reclaimed it.
-- `lease_expires_at` determines when an abandoned execution becomes eligible for recovery.
-- `cancel_requested_at` supports cooperative cancellation of running jobs.
-- `scheduled_for` identifies the intended occurrence time of a schedule-generated job.
-
-### 2.4 job_attempts
-
-Stores the execution history of each job.
-
-| Column | Type | Constraints | Description |
-|---|---|---|---|
-| id | UUID | Primary Key | Attempt identifier |
-| job_id | UUID | Foreign Key, NOT NULL | Associated job |
-| attempt_number | INTEGER | NOT NULL | Attempt sequence |
-| worker_id | VARCHAR(150) | NOT NULL | Executing worker |
-| claim_token | UUID | NOT NULL | Execution claim identifier |
-| status | VARCHAR(30) | NOT NULL | Attempt outcome |
-| started_at | TIMESTAMPTZ | NOT NULL | Execution start |
-| finished_at | TIMESTAMPTZ | NULL | Execution end |
-| duration_ms | BIGINT | NULL | Execution duration |
-| error_message | TEXT | NULL | Failure message |
-| error_type | VARCHAR(150) | NULL | Failure category |
-| error_details | JSONB | NULL | Structured failure information |
-
-Each execution attempt is recorded separately.
+QueuePilot uses PostgreSQL as its durable storage layer. The database is the authoritative source of truth for accounts, API credentials, job state, execution attempts, schedule definitions, and pending outbox events.
 
-A unique constraint on `(job_id, attempt_number)` prevents duplicate attempt records for the same attempt number.
+Redis Streams is used for message transport between the outbox publisher and workers. Job state and execution history remain persisted in PostgreSQL.
 
-Attempt statuses include:
+The database schema is managed through Flyway migrations.
+
+### Core tables
 
-- RUNNING
-- SUCCEEDED
-- FAILED
-- TIMED_OUT
+| Table | Responsibility |
+|---|---|
+| `accounts` | Stores accounts using QueuePilot |
+| `api_keys` | Stores hashed API credentials associated with accounts |
+| `jobs` | Stores submitted jobs and their execution state |
+| `job_attempts` | Stores individual job execution attempts |
+| `schedules` | Stores schedule definitions for potential scheduled execution |
+| `outbox_events` | Stores events waiting to be published to Redis Streams |
 
-### 2.5 schedules
+**Implementation note:** All six tables and their corresponding JPA entities exist. However, the presence of schedule and cancellation-related database structures does not mean those application workflows are implemented.
 
-Stores persistent one-time and recurring job schedules.
+## 2. Schema Migrations
 
-| Column | Type | Constraints | Description |
-|---|---|---|---|
-| id | UUID | Primary Key | Schedule identifier |
-| account_id | UUID | Foreign Key, NOT NULL | Schedule owner |
-| name | VARCHAR(150) | NOT NULL | Schedule name |
-| job_type | VARCHAR(100) | NOT NULL | Handler type |
-| payload | JSONB | NOT NULL | Job input |
-| schedule_type | VARCHAR(30) | NOT NULL | ONE_TIME or RECURRING |
-| cron_expression | VARCHAR(100) | NULL | Recurrence expression |
-| timezone | VARCHAR(100) | NOT NULL | Schedule timezone |
-| next_run_at | TIMESTAMPTZ | NULL | Next execution time |
-| last_run_at | TIMESTAMPTZ | NULL | Previous execution time |
-| start_at | TIMESTAMPTZ | NULL | Optional start boundary |
-| end_at | TIMESTAMPTZ | NULL | Optional end boundary |
-| status | VARCHAR(30) | NOT NULL | Schedule state |
-| created_at | TIMESTAMPTZ | NOT NULL | Creation time |
-| updated_at | TIMESTAMPTZ | NOT NULL | Last update time |
+Flyway manages database schema changes.
 
-Schedule statuses include:
+| Migration | Description |
+|---|---|
+| `V1__create_initial_schema.sql` | Creates accounts, API keys, schedules, jobs, job attempts, and outbox events |
+| `V2__add_outbox_available_at.sql` | Adds `available_at` to outbox events and creates an index for publication eligibility |
 
-- ACTIVE
-- PAUSED
-- COMPLETED
-- CANCELLED
+The migrations are located in:
 
-The scheduler identifies due schedules and creates ordinary job records.
+`backend/src/main/resources/db/migration/`
 
-Scheduled jobs use the same execution pipeline as manually submitted jobs.
+## 3. Table Design
 
-The scheduler creates the job and advances the schedule's `next_run_at` within the same database transaction.
+### 3.1 Accounts
 
-A unique schedule occurrence constraint prevents duplicate jobs from being created for the same scheduled execution time.
+The `accounts` table stores clients using QueuePilot.
 
-### 2.6 outbox_events
+| Column | Type | Constraints |
+|---|---|---|
+| `id` | UUID | Primary key, generated by default |
+| `name` | VARCHAR(150) | NOT NULL |
+| `created_at` | TIMESTAMPTZ | NOT NULL, defaults to current time |
+| `updated_at` | TIMESTAMPTZ | NOT NULL, defaults to current time |
 
-Stores events that must be published to Redis Streams.
+Each account can have multiple API keys, jobs, and schedule definitions.
 
-| Column | Type | Constraints | Description |
-|---|---|---|---|
-| id | UUID | Primary Key | Event identifier |
-| job_id | UUID | Foreign Key, NOT NULL | Associated job |
-| event_type | VARCHAR(100) | NOT NULL | Event category |
-| payload | JSONB | NOT NULL | Event data |
-| created_at | TIMESTAMPTZ | NOT NULL | Event creation time |
-| published_at | TIMESTAMPTZ | NULL | Successful publication time |
-| lease_owner | VARCHAR(150) | NULL | Current dispatcher |
-| lease_expires_at | TIMESTAMPTZ | NULL | Dispatcher lease expiration |
-| publish_attempts | INTEGER | NOT NULL, DEFAULT 0 | Publication attempts |
-| last_attempt_at | TIMESTAMPTZ | NULL | Last publication attempt time |
-| last_error | TEXT | NULL | Latest publication failure |
+The JPA entity updates timestamps through `@PrePersist` and `@PreUpdate` lifecycle callbacks.
 
-Outbox events are inserted in the same PostgreSQL transaction as their corresponding job records.
+### 3.2 API Keys
 
-The dispatcher:
+The `api_keys` table stores API credentials associated with accounts.
 
-1. Identifies eligible unpublished events.
-2. Claims events using database-backed locking or leases.
-3. Publishes events to Redis Streams.
-4. Marks successfully published events.
-5. Records failed publication attempts for retry.
+| Column | Type | Constraints |
+|---|---|---|
+| `id` | UUID | Primary key, generated by default |
+| `account_id` | UUID | NOT NULL, foreign key to `accounts.id` |
+| `name` | VARCHAR(100) | NOT NULL |
+| `key_prefix` | VARCHAR(20) | NOT NULL |
+| `key_hash` | VARCHAR(255) | NOT NULL, UNIQUE |
+| `expires_at` | TIMESTAMPTZ | Nullable |
+| `revoked_at` | TIMESTAMPTZ | Nullable |
+| `created_at` | TIMESTAMPTZ | NOT NULL, defaults to current time |
 
-Duplicate event publication is possible if the dispatcher crashes after publishing but before marking the event as published. Workers must safely handle duplicate messages.
+**Credential storage:**
 
-## 3. Entity Relationships
+- The database stores the API key hash rather than the raw credential.
+- `key_hash` has a unique constraint.
+- `key_prefix` is stored separately from the hash.
+- `expires_at` and `revoked_at` provide fields for credential expiration and revocation.
 
-- One account can own multiple API keys.
-- One account can submit multiple jobs.
-- One account can own multiple schedules.
-- One job can have multiple execution attempts.
-- One schedule can generate multiple jobs.
-- One job can produce multiple outbox events.
-- One schedule-generated job can reference its source schedule.
+The application uses SHA-256 hashing for API key validation.
 
-All account-owned resources must be isolated through account ownership checks.
+API key provisioning is currently performed through controlled database setup rather than a public API endpoint.
 
-## 4. Important Database Constraints
+### 3.3 Jobs
 
-The database will enforce the following constraints.
+The `jobs` table is the central table of the job-processing system. It stores submitted job definitions, execution state, retry information, and worker claim metadata.
 
-### Primary and foreign keys
+| Column | Type | Constraints / Purpose |
+|---|---|---|
+| `id` | UUID | Primary key |
+| `account_id` | UUID | NOT NULL, foreign key to `accounts.id` |
+| `schedule_id` | UUID | Nullable foreign key to `schedules.id` |
+| `job_type` | VARCHAR(100) | NOT NULL |
+| `status` | VARCHAR(30) | NOT NULL, constrained to supported states |
+| `priority` | INTEGER | NOT NULL, default 2, constrained to 1–4 |
+| `payload` | JSONB | NOT NULL |
+| `idempotency_key` | VARCHAR(255) | Nullable |
+| `attempt_count` | INTEGER | NOT NULL, default 0 |
+| `max_attempts` | INTEGER | NOT NULL, default 3 |
+| `available_at` | TIMESTAMPTZ | NOT NULL, default current time |
+| `scheduled_for` | TIMESTAMPTZ | Nullable |
+| `timeout_seconds` | INTEGER | NOT NULL, default 300 |
+| `worker_id` | VARCHAR(150) | Nullable |
+| `claim_token` | UUID | Nullable |
+| `claimed_at` | TIMESTAMPTZ | Nullable |
+| `lease_expires_at` | TIMESTAMPTZ | Nullable |
+| `heartbeat_at` | TIMESTAMPTZ | Nullable |
+| `cancel_requested_at` | TIMESTAMPTZ | Nullable |
+| `result` | JSONB | Nullable |
+| `last_error` | TEXT | Nullable |
+| `created_at` | TIMESTAMPTZ | NOT NULL, defaults to current time |
+| `updated_at` | TIMESTAMPTZ | NOT NULL, defaults to current time |
+| `completed_at` | TIMESTAMPTZ | Nullable |
 
-- Primary keys on all tables.
-- Foreign key relationships between related records.
-- Appropriate NOT NULL constraints on mandatory fields.
+#### Job statuses
 
-### Uniqueness
+The database restricts job status values to:
 
-- Unique API key hashes.
-- Unique idempotency keys per account when provided.
-- Unique attempt numbers per job.
-- Unique scheduled occurrences per schedule.
+- `QUEUED`
+- `RUNNING`
+- `RETRY_WAIT`
+- `SUCCEEDED`
+- `FAILED`
+- `CANCELLED`
 
-### Validation
+The application currently uses the first five states in its job execution lifecycle. `CANCELLED` exists in the schema, but a public cancellation workflow is not implemented.
 
-- Non-negative attempt counts.
-- Positive maximum attempt counts.
-- Positive timeout values.
-- Valid job statuses.
-- Valid schedule types and statuses.
-- Valid attempt statuses.
-- Valid priority range.
+#### Priority values
 
-### Idempotency indexes
+The application maps priorities as follows:
 
-Unique idempotency keys per account:
+| Priority | Database value |
+|---|---:|
+| LOW | 1 |
+| NORMAL | 2 |
+| HIGH | 3 |
+| CRITICAL | 4 |
 
-```sql
-CREATE UNIQUE INDEX uq_jobs_account_idempotency
-ON jobs (account_id, idempotency_key)
-WHERE idempotency_key IS NOT NULL;
-```
+The database enforces the range from 1 through 4.
 
-Prevent duplicate scheduled job occurrences:
+#### Idempotency
 
-```sql
-CREATE UNIQUE INDEX uq_jobs_schedule_occurrence
-ON jobs (schedule_id, scheduled_for)
-WHERE schedule_id IS NOT NULL;
-```
+The database creates a partial unique index on `(account_id, idempotency_key)` when the idempotency key is not null.
 
-## 5. Important Indexes
+This prevents duplicate idempotency keys within the same account.
 
-Indexes will support common API queries and background processing operations.
+At the application level:
 
-### Jobs
+- An equivalent request using an existing key returns the existing job.
+- Reusing the key with a different request returns HTTP 409 Conflict.
+- Requests without an idempotency key are treated as independent submissions.
 
-- Jobs by account and creation time.
-- Jobs by account and status.
-- Eligible queued and retry-wait jobs.
-- Running jobs with expired execution leases.
-- Jobs by schedule and scheduled occurrence.
+#### Worker claim metadata
 
-### Job attempts
+The job table stores the metadata required for worker ownership and lease-based recovery:
 
-- Job attempts by job ID and attempt number.
+- `worker_id` identifies the worker claiming the job.
+- `claim_token` identifies the specific execution claim.
+- `claimed_at` records when the job was claimed.
+- `lease_expires_at` records the claim's expiration time.
+- `heartbeat_at` is initialized when a job is claimed.
 
-### Schedules
+The application validates the claim token when persisting execution results. This prevents a result associated with an older claim from updating a job after it has been reclaimed under a different token.
 
-- Active schedules by next execution time.
+**Important:** Periodic heartbeat updates and lease renewal are not implemented. The `heartbeat_at` column is currently initialized during claiming and cleared when the claim ends.
 
-### Outbox events
+The `cancel_requested_at` column is also present, but cooperative cancellation is not implemented.
 
-- Unpublished events ordered by creation time.
-- Events with expired dispatcher leases.
+#### Timeout field
 
-### API keys
+`timeout_seconds` stores the requested job timeout value and is validated during submission.
 
-- API keys by key hash.
+It should not be confused with the worker lease duration. Complete handler-level timeout enforcement and cooperative cancellation are not currently implemented.
 
-Partial indexes will be used where appropriate to avoid indexing records that are irrelevant to frequently executed background queries.
+### 3.4 Job Attempts
 
-## 6. Job Claiming and Execution Coordination
+The `job_attempts` table stores the execution history of each job.
 
-Workers must coordinate through PostgreSQL to prevent concurrent execution of the same job.
+Each successful claim creates a corresponding execution-attempt record.
 
-The job-claiming process follows these principles:
+| Column | Type | Constraints / Purpose |
+|---|---|---|
+| `id` | UUID | Primary key |
+| `job_id` | UUID | NOT NULL, foreign key to `jobs.id` |
+| `attempt_number` | INTEGER | NOT NULL, greater than zero |
+| `worker_id` | VARCHAR(150) | NOT NULL |
+| `claim_token` | UUID | NOT NULL |
+| `status` | VARCHAR(30) | NOT NULL, constrained to supported states |
+| `started_at` | TIMESTAMPTZ | NOT NULL, defaults to current time |
+| `finished_at` | TIMESTAMPTZ | Nullable |
+| `duration_ms` | BIGINT | Nullable, non-negative |
+| `error_message` | TEXT | Nullable |
+| `error_type` | VARCHAR(150) | Nullable |
+| `error_details` | JSONB | Nullable |
 
-1. A worker receives a message from Redis Streams.
-2. The worker attempts to claim the corresponding eligible job using an atomic database transaction.
-3. The claim operation checks job status, execution eligibility and current lease state.
-4. A successful claim assigns a worker ID and a unique claim token.
-5. The attempt record is created and the job's attempt count is incremented in the same transaction.
-6. The worker periodically renews its lease and updates its heartbeat.
-7. The worker persists the execution outcome before acknowledging the Redis message.
+#### Attempt statuses
 
-Database row locking, conditional updates or `FOR UPDATE SKIP LOCKED` will be used to coordinate concurrent workers.
+- `RUNNING`
+- `SUCCEEDED`
+- `FAILED`
+- `TIMED_OUT`
 
-A worker whose claim token is no longer current must not be allowed to update the job's execution state.
+#### Attempt tracking
 
-## 7. Retry and Failure Recovery
+Each attempt records:
 
-Failed executions are recorded in `job_attempts`.
+- The job being executed.
+- Its sequential attempt number.
+- The worker responsible for execution.
+- The claim token associated with the execution.
+- Start and finish timestamps.
+- Execution duration.
+- Failure or timeout information, when applicable.
 
-Retryable failures move the job into `RETRY_WAIT`.
+A unique constraint on `(job_id, attempt_number)` prevents duplicate attempt numbers for the same job.
 
-The job's `available_at` timestamp determines when it becomes eligible for another execution.
+The application updates attempt records when execution succeeds, fails, or is recovered after an expired worker lease.
 
-Retry delays use exponential backoff with configurable limits and jitter.
+### 3.5 Schedules
 
-When the maximum attempt count is reached, the job moves to `FAILED`.
+The `schedules` table stores definitions for one-time and recurring job schedules.
 
-Jobs with expired worker leases are identified by a recovery process and made eligible for safe reprocessing.
+| Column | Type | Constraints / Purpose |
+|---|---|---|
+| `id` | UUID | Primary key |
+| `account_id` | UUID | NOT NULL, foreign key to `accounts.id` |
+| `name` | VARCHAR(150) | NOT NULL |
+| `job_type` | VARCHAR(100) | NOT NULL |
+| `payload` | JSONB | NOT NULL |
+| `schedule_type` | VARCHAR(30) | NOT NULL |
+| `cron_expression` | VARCHAR(100) | Nullable |
+| `timezone` | VARCHAR(100) | NOT NULL |
+| `next_run_at` | TIMESTAMPTZ | Nullable |
+| `last_run_at` | TIMESTAMPTZ | Nullable |
+| `start_at` | TIMESTAMPTZ | Nullable |
+| `end_at` | TIMESTAMPTZ | Nullable |
+| `status` | VARCHAR(30) | NOT NULL |
+| `created_at` | TIMESTAMPTZ | NOT NULL, defaults to current time |
+| `updated_at` | TIMESTAMPTZ | NOT NULL, defaults to current time |
 
-Expired leases do not guarantee that the original worker has stopped executing. External side effects must therefore be designed to tolerate duplicate execution where possible.
+#### Schedule types
 
-## 8. Database Design Principles
+The database permits:
 
-1. PostgreSQL is the authoritative source of job state.
-2. Redis is not used as the permanent job record store.
-3. Job attempts are stored separately from the main job record.
-4. Account ownership is enforced through application authorization and database queries.
-5. JSONB is used for flexible task-specific payloads and results.
-6. Database transactions protect critical state transitions.
-7. Indexes support efficient job retrieval and background processing.
-8. Timestamps use TIMESTAMPTZ to avoid timezone ambiguity.
-9. Critical worker operations use atomic database updates.
-10. Historical execution records should be preserved.
+- `ONE_TIME`
+- `RECURRING`
 
-## 9. Account Provisioning
+#### Schedule statuses
 
-The initial version will use controlled account provisioning rather than public registration.
+The database permits:
 
-- The first account is created through a database seed or controlled administrative setup.
-- An API key is generated through a secure provisioning process.
-- The raw API key is displayed only once.
-- Subsequent API requests authenticate using the generated key.
-- Revoked or expired API keys cannot authenticate.
+- `ACTIVE`
+- `PAUSED`
+- `COMPLETED`
+- `CANCELLED`
 
-Account deletion must not automatically delete job execution history. A controlled retention or archival process can be introduced later.
+The schema also enforces that `end_at` cannot be earlier than `start_at` when both are provided.
 
-## 10. Future Database Considerations
+**Implementation status:** Schedule definitions are represented in the database and JPA entity, but a scheduler that evaluates due schedules and creates jobs is not implemented. The schedule-related columns and constraints should therefore be understood as schema support for a planned capability, not an operational scheduling feature.
 
-Potential future additions include:
+### 3.6 Outbox Events
 
-- Job tags and metadata.
-- Job dependencies.
-- Dead-letter handling.
-- Per-account quotas.
-- Audit logs.
-- Worker registration and health information.
-- Job result retention policies.
-- Execution cost tracking.
+The `outbox_events` table stores events that must be published to Redis Streams.
 
-These features are outside the initial implementation scope and can be introduced as the platform evolves.
+An outbox event is persisted in the same database transaction as its associated job state change.
+
+| Column | Type | Constraints / Purpose |
+|---|---|---|
+| `id` | UUID | Primary key |
+| `job_id` | UUID | NOT NULL, foreign key to `jobs.id` |
+| `event_type` | VARCHAR(100) | NOT NULL |
+| `payload` | JSONB | NOT NULL |
+| `created_at` | TIMESTAMPTZ | NOT NULL, defaults to current time |
+| `available_at` | TIMESTAMPTZ | NOT NULL, added in V2 |
+| `published_at` | TIMESTAMPTZ | Nullable |
+| `lease_owner` | VARCHAR(150) | Nullable |
+| `lease_expires_at` | TIMESTAMPTZ | Nullable |
+| `publish_attempts` | INTEGER | NOT NULL, default 0 |
+| `last_attempt_at` | TIMESTAMPTZ | Nullable |
+| `last_error` | TEXT | Nullable |
+
+#### Outbox publishing lifecycle
+
+1. The application persists a job and its corresponding outbox event in one database transaction.
+2. The outbox publisher selects eligible unpublished events.
+3. It claims events using lease metadata.
+4. Events are published to Redis Streams.
+5. Successfully published events receive a `published_at` timestamp and have their publishing lease cleared.
+6. Publishing failures are recorded for subsequent processing.
+
+The `available_at` column allows events to become eligible for publication at a specified time. It is also used for delayed retry events.
+
+The outbox provides durable event storage, but PostgreSQL and Redis do not participate in a single atomic transaction. A crash after Redis publication but before the database records publication can result in duplicate publication. The consumer and job-claim logic must therefore tolerate duplicate messages.
+
+## 4. Relationships
+
+The database relationships are:
+
+| Parent | Child | Relationship |
+|---|---|---|
+| `accounts` | `api_keys` | One-to-many |
+| `accounts` | `jobs` | One-to-many |
+| `accounts` | `schedules` | One-to-many |
+| `schedules` | `jobs` | One-to-many |
+| `jobs` | `job_attempts` | One-to-many |
+| `jobs` | `outbox_events` | One-to-many |
+
+All relationships are enforced through foreign keys.
+
+The migrations do not define cascading delete behavior for these foreign keys.
+
+## 5. Database Constraints and Indexes
+
+### 5.1 Constraints
+
+The migrations define the following important constraints:
+
+| Constraint | Purpose |
+|---|---|
+| Primary keys | Unique row identification |
+| Foreign keys | Enforce account, schedule, job, and attempt relationships |
+| Unique API key hash | Prevent duplicate stored credential hashes |
+| Unique account/idempotency key | Prevent duplicate idempotency keys within an account |
+| Unique job/attempt number | Prevent duplicate attempt numbers |
+| Unique schedule occurrence | Prevent duplicate `(schedule_id, scheduled_for)` combinations when `schedule_id` is not null |
+| Job status check | Restrict job status values |
+| Job priority check | Restrict priority to 1–4 |
+| Job attempt count check | Prevent negative attempt counts |
+| Job max attempts check | Require a positive maximum |
+| Job timeout check | Require a positive timeout |
+| Job schedule check | Require `scheduled_for` when `schedule_id` is present |
+| Attempt status check | Restrict attempt status values |
+| Attempt duration check | Prevent negative durations |
+| Attempt timestamp check | Prevent finish times earlier than start times |
+| Schedule type check | Restrict schedule types |
+| Schedule status check | Restrict schedule statuses |
+| Schedule date range check | Prevent end dates earlier than start dates |
+| Outbox publish attempts check | Prevent negative publication-attempt counts |
+
+Application-level validation provides additional checks beyond database constraints.
+
+For example, the database requires a positive `max_attempts`, while the job submission API restricts the value to 1–20.
+
+### 5.2 Indexes
+
+The migrations create these indexes:
+
+| Index | Table | Purpose |
+|---|---|---|
+| `idx_api_keys_account_id` | `api_keys` | Find API keys belonging to an account |
+| `idx_schedules_account_id` | `schedules` | Find schedules belonging to an account |
+| `idx_schedules_due` | `schedules` | Support lookup of active schedules by `next_run_at` |
+| `uq_jobs_account_idempotency` | `jobs` | Enforce account-scoped idempotency |
+| `uq_jobs_schedule_occurrence` | `jobs` | Enforce unique scheduled occurrences |
+| `idx_jobs_account_created` | `jobs` | Support account-based job listing ordered by creation time |
+| `idx_jobs_account_status` | `jobs` | Support account and status filtering |
+| `idx_jobs_eligible` | `jobs` | Support lookup of queued and retry-wait jobs |
+| `idx_jobs_expired_leases` | `jobs` | Support recovery of jobs with expired worker leases |
+| `idx_job_attempts_job_id` | `job_attempts` | Support lookup of attempts by job and attempt number |
+| `idx_outbox_unpublished` | `outbox_events` | Find unpublished events |
+| `idx_outbox_expired_leases` | `outbox_events` | Find unpublished events with expired leases |
+| `idx_outbox_available` | `outbox_events` | Support lookup of unpublished events by availability and creation time |
+
+Several indexes are partial indexes and apply only to rows matching their defined conditions.
+
+## 6. Job Claiming and Execution Persistence
+
+PostgreSQL is responsible for authoritative job claiming.
+
+The worker claim process uses a database transaction and `SELECT ... FOR UPDATE SKIP LOCKED` to prevent multiple workers from claiming the same eligible job concurrently.
+
+The claim process:
+
+1. Selects eligible queued or retry-wait jobs.
+2. Locks selected rows while skipping rows locked by other transactions.
+3. Assigns a worker ID and a new claim token.
+4. Records claim and lease timestamps.
+5. Increments the job's attempt count.
+6. Creates a corresponding `job_attempts` record.
+
+Execution outcomes are persisted in PostgreSQL before the corresponding Redis message is acknowledged.
+
+The claim token is checked when updating the job's execution result. This protects database state from results associated with an obsolete claim. It does not guarantee that an old worker's external side effects have been stopped.
+
+## 7. Retry Persistence
+
+When an execution attempt fails, the application determines whether the failure is retryable and whether the job has attempts remaining.
+
+For retryable failures:
+
+1. The current attempt is marked `FAILED`.
+2. The job transitions to `RETRY_WAIT`.
+3. The next eligible execution time is stored in `available_at`.
+4. A `JOB_RETRY_SCHEDULED` outbox event is persisted.
+5. The outbox publisher makes the event available to workers when eligible.
+
+The current retry policy uses exponential backoff:
+
+- Initial delay: 5 seconds
+- Multiplier: 2
+- Maximum delay: 300 seconds
+- Jitter: not implemented
+
+The retry policy is implemented in application logic, not through a database constraint.
+
+When the maximum number of attempts is exhausted, the job transitions to `FAILED`.
+
+## 8. Worker Lease Recovery
+
+The database stores lease metadata for running jobs.
+
+The recovery process identifies jobs whose leases have expired and whose status is still `RUNNING`.
+
+Recovery records the abandoned attempt as `TIMED_OUT` and makes the job eligible for another attempt when attempts remain.
+
+The lease metadata supports recovery after a worker crashes or stops processing a job.
+
+Periodic heartbeat renewal is not implemented. Lease expiration is the recovery mechanism currently used by the application.
+
+## 9. PostgreSQL and Redis Responsibilities
+
+| Responsibility | PostgreSQL | Redis Streams |
+|---|---|---|
+| Job records | Authoritative storage | Not stored as authoritative state |
+| Job status | Authoritative storage | Not authoritative |
+| Execution attempts | Authoritative storage | Not authoritative |
+| Outbox events | Durable event storage | Published messages |
+| Message delivery | Not responsible | Responsible |
+| Consumer groups | Not responsible | Responsible |
+| Pending message tracking | Not responsible | Responsible |
+| Worker claim coordination | Row-level locking and claim metadata | Message distribution |
+
+PostgreSQL remains the source of truth even when Redis messages are duplicated or recovered.
+
+## 10. Current Limitations and Future Improvements
+
+The current schema provides a foundation for additional capabilities, but several database fields are not yet connected to complete application workflows.
+
+| Capability | Current status |
+|---|---|
+| Account and API key persistence | Implemented |
+| Job submission and persistence | Implemented |
+| Account-scoped idempotency | Implemented |
+| Execution attempt tracking | Implemented |
+| Transactional outbox | Implemented |
+| Lease-based worker recovery | Implemented |
+| Retry scheduling | Implemented |
+| Periodic worker heartbeat renewal | Not implemented |
+| Cooperative job cancellation | Not implemented |
+| Scheduled job execution | Not implemented |
+| Job retrieval and listing API | Not implemented |
+| Public API key provisioning | Not implemented |
+
+Potential future database improvements include:
+
+- Implementing schedule evaluation and scheduled job creation.
+- Adding complete cancellation and cooperative shutdown support.
+- Adding heartbeat renewal if long-running job execution requires it.
+- Adding database-level operational metrics and retention policies.
+- Adding explicit indexes based on observed query plans and production workloads.
+- Defining a controlled archival and cleanup strategy for completed jobs and attempts.
+
+## 11. Design Principles
+
+QueuePilot's database design follows these principles:
+
+1. **Durability:** PostgreSQL stores authoritative job state and execution history.
+2. **Transactional consistency:** Job submission and outbox event creation occur within the same database transaction.
+3. **Concurrency safety:** Row-level locking with `SKIP LOCKED` supports concurrent worker claiming.
+4. **Execution traceability:** Each attempt has its own persisted record, worker identity, and claim token.
+5. **Retry persistence:** Retry eligibility and timing are stored in the database.
+6. **Failure recovery:** Lease metadata supports recovery of jobs abandoned by failed workers.
+7. **Transport separation:** Redis Streams handles message delivery without replacing PostgreSQL as the source of truth.
+8. **Schema evolution:** Flyway migrations provide version-controlled database changes.
