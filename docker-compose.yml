@@ -50,6 +50,55 @@ services:
       retries: 10
     restart: unless-stopped
 
+  api:
+    image: queuepilot:local
+    build:
+      context: ./backend
+    ports:
+      - "8080:8080"
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:-queuepilot}
+      POSTGRES_USER: ${POSTGRES_USER:-queuepilot}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-queuepilot_local_password}
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      WORKER_ID: queuepilot-api
+      QUEUEPILOT_WORKER_ENABLED: "false"
+      QUEUEPILOT_LEASE_RECOVERY_ENABLED: "false"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  worker:
+    image: queuepilot:local
+    build:
+      context: ./backend
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:-queuepilot}
+      POSTGRES_USER: ${POSTGRES_USER:-queuepilot}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-queuepilot_local_password}
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      QUEUEPILOT_WORKER_ENABLED: "true"
+      QUEUEPILOT_LEASE_RECOVERY_ENABLED: "true"
+    entrypoint:
+      - sh
+      - -c
+      - 'export WORKER_ID="$$HOSTNAME"; exec java -jar /app/app.jar'
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
 volumes:
   postgres_data:
   postgres_test_data:

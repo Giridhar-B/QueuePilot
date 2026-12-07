@@ -137,4 +137,36 @@ class JobTest {
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessage("Only running jobs can complete execution");
     }
+
+    @Test
+        void shouldRejectStaleWorkerCompletionAfterLeaseRecovery() {
+        Job job = createJob(3);
+        UUID originalClaimToken = claimJob(job);
+
+        Instant recoveredAt = Instant.now();
+
+        // Simulate lease recovery.
+        job.markFailed(
+                originalClaimToken,
+                "Job execution lease expired before completion",
+                recoveredAt,
+                recoveredAt.plusSeconds(5)
+        );
+
+        // The original worker attempts to report success.
+        assertThatThrownBy(() ->
+                job.markSucceeded(
+                        originalClaimToken,
+                        Map.of("message", "Late success"),
+                        Instant.now()
+                )
+        )
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("Only running jobs can complete execution");
+
+        assertThat(job.getStatus()).isEqualTo("RETRY_WAIT");
+        assertThat(job.getClaimToken()).isNull();
+        }
+
+
 }

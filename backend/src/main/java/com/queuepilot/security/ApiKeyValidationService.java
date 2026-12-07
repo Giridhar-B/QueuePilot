@@ -1,8 +1,10 @@
 
-package com.queuepilot.service;
+package com.queuepilot.security;
 
 import com.queuepilot.entity.ApiKey;
 import com.queuepilot.repository.ApiKeyRepository;
+import com.queuepilot.service.ApiKeyService;
+
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -25,10 +27,12 @@ public class ApiKeyValidationService {
 
     @Transactional(readOnly = true)
     public UUID validate(String rawApiKey) {
+
         String keyHash = apiKeyService.hashApiKey(rawApiKey);
 
         ApiKey apiKey = apiKeyRepository.findByKeyHash(keyHash)
-                .orElseThrow(() -> new IllegalArgumentException("Invalid API key"));
+                .orElseThrow(() ->
+                        new IllegalArgumentException("Invalid API key"));
 
         Instant now = Instant.now();
 

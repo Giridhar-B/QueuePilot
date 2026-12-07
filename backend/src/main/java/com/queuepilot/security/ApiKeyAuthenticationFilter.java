@@ -1,7 +1,7 @@
 
 package com.queuepilot.security;
 
-import com.queuepilot.service.ApiKeyValidationService;
+import com.queuepilot.security.ApiKeyValidationService;
 
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
