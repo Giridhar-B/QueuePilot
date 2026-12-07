@@ -1,0 +1,4 @@
+services:
+  api:
+    environment:
+      QUEUEPILOT_RATE_LIMIT_REQUESTS_PER_WINDOW: "10000"
