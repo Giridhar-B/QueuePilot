@@ -2,177 +2,265 @@
 
 ## 1. Project Overview
 
-QueuePilot is a distributed background job processing and orchestration platform built using Java, Spring Boot, PostgreSQL, and Redis Streams.
+QueuePilot is a distributed background job processing platform built using Java 21, Spring Boot, PostgreSQL, and Redis Streams.
 
-It allows client applications to submit background jobs through REST APIs. These jobs are stored durably, queued for processing, and executed asynchronously by background workers.
+Client applications submit jobs through a REST API. The API persists each job in PostgreSQL and records an associated outbox event in the same database transaction. An outbox dispatcher publishes eligible events to Redis Streams, where independent background workers consume messages and execute the corresponding job handlers.
 
-The platform provides:
+PostgreSQL is the durable source of truth. Redis Streams acts as the message transport layer.
 
-- Asynchronous job processing
-- Reliable job delivery
-- Configurable retry mechanisms
-- Exponential backoff
+### Implemented capabilities
+
+- Asynchronous job submission and execution
+- API-key authentication
+- Durable job and execution-attempt records
+- Transactional outbox pattern
+- Redis Streams consumer groups
+- Multiple worker instances
+- Concurrent job claiming using PostgreSQL row locking
 - Job prioritization
-- Worker concurrency management
-- Job scheduling
-- Failure recovery
-- Job execution history
-- API key authentication
-- Monitoring through a web dashboard
+- Idempotent job submission using an optional idempotency key
+- Retry handling with exponential backoff
+- Lease-based recovery of abandoned executions
+- Execution history and persisted job results
+
+### Current scope
+
+The current implementation focuses on the backend job-processing pipeline. It does not include a completed frontend dashboard, general-purpose recurring-job scheduler, or public APIs for job cancellation, manual retry, and job-status queries.
 
 ## 2. Technology Stack
 
 | Component | Technology |
 |---|---|
-| Backend | Java 21, Spring Boot 3.x |
+| Language | Java 21 |
+| Backend Framework | Spring Boot 4.1.2 |
 | Build Tool | Maven |
-| Database | PostgreSQL |
-| Database Migration | Flyway |
-| Message Queue | Redis Streams |
+| Database | PostgreSQL 17 |
+| Database Migrations | Flyway |
+| Message Transport | Redis Streams |
 | ORM | Spring Data JPA / Hibernate |
-| Security | Spring Security |
-| Frontend | React, TypeScript, Vite |
-| Styling | Tailwind CSS |
-| API Documentation | OpenAPI / Swagger |
-| Testing | JUnit 5, Mockito, Testcontainers |
+| Security | Spring Security, API-key authentication |
+| Validation | Jakarta Bean Validation |
+| Testing | JUnit, Mockito, Spring Boot Test |
 | Containerization | Docker, Docker Compose |
+
+The frontend and API documentation tooling are not part of the current implementation.
 
 ## 3. System Components
 
 ### 3.1 REST API
 
-Responsible for:
+The REST API accepts job submissions from authenticated clients.
 
-- Accepting job submissions
-- Authenticating API clients
-- Validating incoming requests
-- Managing job status
-- Supporting job cancellation and manual retries
-- Managing scheduled jobs
+Implemented endpoint:
 
-### 3.2 PostgreSQL
+- `POST /api/v1/jobs` – submits a new job.
 
-Acts as the primary source of truth.
+Responsibilities:
 
-Stores:
+- Validate incoming job-submission requests.
+- Authenticate clients using API keys.
+- Apply job priority and execution-limit defaults.
+- Support optional idempotency keys.
+- Persist the job and its outbox event.
+- Return an HTTP `202 Accepted` response.
 
-- Job records
+The API currently focuses on job submission. Job retrieval, listing, cancellation, and manual retry endpoints are not implemented.
+
+### 3.2 API-Key Authentication
+
+QueuePilot uses API keys to authenticate clients.
+
+- Raw API keys are hashed using SHA-256 before database lookup.
+- The database stores the key hash rather than the raw key.
+- Revoked and expired keys are rejected.
+- Authenticated requests are associated with an account.
+
+Account and API-key provisioning currently requires database-level setup. A public provisioning endpoint is not implemented.
+
+### 3.3 PostgreSQL
+
+PostgreSQL is the primary source of truth for the platform.
+
+It stores:
+
+- Accounts and API-key records
+- Job definitions and payloads
 - Job execution attempts
-- Scheduled jobs
-- API keys (hashed)
 - Outbox events
-- Execution metadata
+- Scheduling-related schema
 
-### 3.3 Redis Streams
+Job records contain execution state, priority, attempt count, availability time, worker claim information, lease information, and execution results or errors.
 
-Responsible for:
+The database also enforces constraints and indexes that support job claiming, idempotency, and lease recovery.
 
-- Delivering job messages to workers
-- Managing consumer groups
-- Tracking pending messages
-- Supporting message acknowledgement
+Although scheduling-related tables exist in the schema, a general-purpose schedule execution service is not currently implemented.
 
-Redis is used as the message transport layer. PostgreSQL remains the durable source of truth.
+### 3.4 Redis Streams
 
-### 3.4 Outbox Dispatcher
+Redis Streams provides asynchronous message transport between the outbox dispatcher and background workers.
 
-Responsible for:
+Responsibilities:
 
-- Reading unpublished outbox events from PostgreSQL
-- Publishing job messages to Redis Streams
-- Retrying failed message publication
-- Marking successfully published events
+- Store published job events.
+- Distribute messages through consumer groups.
+- Track pending messages.
+- Support message acknowledgement.
+- Allow workers to recover eligible pending messages.
 
-### 3.5 Background Workers
+Redis is not the durable source of truth for job state. Job execution state remains in PostgreSQL.
 
-Responsible for:
+### 3.5 Transactional Outbox Dispatcher
 
-- Consuming messages from Redis Streams
-- Claiming jobs for execution
-- Executing the appropriate task handler
-- Recording execution attempts
-- Managing retries and timeouts
-- Updating job status
-- Acknowledging processed messages
+The transactional outbox pattern prevents a job from being persisted without also recording the event required to initiate processing.
 
-### 3.6 Task Handlers
+When a job is submitted:
 
-QueuePilot initially supports:
+1. The job is saved in PostgreSQL.
+2. A corresponding outbox event is saved in the same database transaction.
+3. The dispatcher claims eligible unpublished events.
+4. The dispatcher publishes each event to Redis Streams.
+5. Successfully published events are marked as published.
+6. Publication failures are recorded for subsequent handling.
 
-- Email processing
-- PDF generation
-- Webhook delivery
-- Image processing
+The dispatcher runs periodically and publishes events independently of the original API request.
 
-Each handler implements a common execution contract so new task types can be added without changing the core worker pipeline.
+### 3.6 Background Workers
 
-### 3.7 Reconciliation Service
+Workers consume job events from the Redis Streams consumer group.
 
-Responsible for periodically checking consistency between PostgreSQL and Redis Streams.
+Responsibilities:
 
-- Identifying eligible jobs that have no corresponding queue message
-- Recovering jobs with expired worker leases
-- Detecting unpublished or abandoned outbox events
-- Republishing missing messages when necessary
-- Preventing jobs from remaining stuck indefinitely
+- Recover eligible pending messages.
+- Consume newly published messages.
+- Identify the corresponding job in PostgreSQL.
+- Claim eligible jobs before execution.
+- Invoke the appropriate job handler.
+- Persist execution results and attempt history.
+- Acknowledge messages when the job state permits it.
 
-PostgreSQL remains the source of truth during reconciliation.
+The API and worker roles use the same Spring Boot application, with configuration determining which role is active.
 
-### 3.8 Scheduler
+Multiple worker containers can run concurrently using Docker Compose.
 
-Responsible for:
+### 3.7 Job Claiming and Concurrency Control
 
-- Managing one-time scheduled jobs
-- Managing recurring jobs
-- Identifying due schedules
-- Creating normal jobs for execution through the existing processing pipeline
+Workers must claim jobs before executing them to prevent multiple workers from claiming the same eligible job concurrently.
 
-### 3.9 React Dashboard
+QueuePilot uses PostgreSQL row-level locking with `FOR UPDATE SKIP LOCKED` when selecting eligible jobs.
 
-Provides an interface to:
+When a job is claimed:
 
-- Submit jobs
-- View job status
-- Inspect execution history
-- Monitor failed jobs
-- Retry eligible jobs
-- Cancel eligible jobs
-- Manage scheduled jobs
-- Monitor system health
+- A worker ID is recorded.
+- A unique claim token is generated.
+- A lease expiration time is assigned.
+- A new execution-attempt record is created.
+
+This allows multiple workers to claim different eligible jobs without waiting on rows already locked by other workers.
+
+### 3.8 Job Execution and Task Handlers
+
+The worker execution pipeline delegates processing to handlers through a common handler contract.
+
+The currently implemented handlers are:
+
+| Handler | Current behavior |
+|---|---|
+| EMAIL | Validates recipient, subject, and body fields. Does not send an actual email. |
+| PDF | Validates PDF-related input, including content and filename. Does not generate a PDF file. |
+| WEBHOOK | Executes HTTP requests and classifies responses into successful, retryable, or non-retryable outcomes. |
+
+The WEBHOOK handler supports GET, POST, PUT, PATCH, and DELETE requests.
+
+Image processing is not currently implemented.
+
+### 3.9 Retry and Failure Handling
+
+Failed executions are recorded in PostgreSQL.
+
+The retry mechanism:
+
+- Distinguishes retryable failures from non-retryable failures.
+- Checks the configured maximum attempt count.
+- Calculates retry delays using exponential backoff.
+- Caps the retry delay at five minutes.
+- Records a retry-scheduled outbox event when another attempt is permitted.
+
+The initial retry delay is five seconds.
+
+Each execution attempt is persisted separately, allowing the platform to retain execution history.
+
+### 3.10 Lease-Based Recovery
+
+A worker may stop unexpectedly while processing a job. QueuePilot uses database-backed leases to detect abandoned executions.
+
+The lease recovery component periodically checks for expired job leases and recovers eligible abandoned executions.
+
+A recovered job can become eligible for another attempt and be processed by a surviving worker.
+
+This mechanism was verified in a Docker Compose crash-recovery test: a worker container was terminated during an execution, the lease expired, and another worker successfully completed the subsequent attempt.
+
+This is lease-based execution recovery, not a general-purpose PostgreSQL-to-Redis reconciliation service.
 
 ## 4. High-Level Job Processing Flow
 
-1. A client submits a job through the REST API.
-2. The API validates and authenticates the request.
-3. The job and its outbox event are saved in PostgreSQL within a database transaction.
+1. A client submits a job through `POST /api/v1/jobs`.
+2. The API authenticates the API key and validates the request.
+3. The job and its outbox event are persisted in one PostgreSQL transaction.
 4. The outbox dispatcher publishes the event to Redis Streams.
-5. A background worker consumes the message.
-6. The worker claims the job and executes its handler.
-7. The execution result and attempt history are persisted in PostgreSQL.
-8. The worker acknowledges the Redis message.
+5. A worker consumes the event from the consumer group.
+6. The worker claims the corresponding job in PostgreSQL.
+7. The worker executes the appropriate handler.
+8. The execution result and attempt history are persisted in PostgreSQL.
+9. The worker acknowledges the Redis message when the job state permits it.
 
-## 5. Reliability Principles
+## 5. Reliability and Delivery Guarantees
 
-QueuePilot follows these principles:
+QueuePilot uses several mechanisms to improve reliability:
 
-- PostgreSQL is the source of truth.
-- Redis Streams provides message delivery.
-- The transactional outbox pattern prevents jobs from being lost between database persistence and queue publication.
-- Workers use safe job-claiming mechanisms to coordinate concurrent execution.
-- Failed jobs can be retried with exponential backoff.
-- Abandoned executions can be recovered.
-- Duplicate message delivery is expected and handled through idempotency protections.
-- The system provides at-least-once processing, not exactly-once external side effects.
+- **Durable state:** PostgreSQL stores job and execution state.
+- **Transactional outbox:** Job persistence and event creation happen in the same database transaction.
+- **Concurrent claiming:** PostgreSQL row locking prevents competing workers from claiming the same eligible job simultaneously.
+- **Consumer groups:** Redis Streams distributes messages across worker instances.
+- **Pending-message recovery:** Workers can recover eligible messages left pending by interrupted consumers.
+- **Execution leases:** Expired leases allow abandoned jobs to be recovered.
+- **Retry handling:** Retryable failures can be rescheduled using exponential backoff.
+- **Submission idempotency:** An optional idempotency key prevents equivalent submissions from creating duplicate jobs for the same account.
+
+The system follows an at-least-once processing model. Duplicate message delivery and repeated execution attempts are possible. The platform does not guarantee exactly-once execution of external side effects; handlers that perform external operations should implement appropriate idempotency protections.
 
 ## 6. Deployment Architecture
 
-The initial deployment uses Docker Compose to run:
+The current deployment uses Docker Compose to run:
 
-- Spring Boot backend
+- One Spring Boot API container
+- Multiple Spring Boot worker containers
 - PostgreSQL
 - Redis
-- React frontend
 
-The backend initially runs as a modular monolith. API handling, scheduling, dispatching, and worker execution are separate logical components within the application.
+The API and workers use the same backend image but run with different configuration.
 
-This architecture allows us to maintain clear module boundaries while keeping initial deployment and development manageable.
+The worker service can be scaled independently. For example:
+
+```bash
+docker compose up -d --build --scale worker=3
+```
+
+PostgreSQL and Redis run as separate infrastructure services with persistent Docker volumes.
+
+The backend follows a modular monolith architecture: API handling, job submission, outbox publishing, worker consumption, execution, and recovery are separate logical components within one Spring Boot application.
+
+## 7. Planned Extensions
+
+The following capabilities are potential future extensions and should not be considered implemented features:
+
+- React-based monitoring dashboard
+- Job retrieval and listing APIs
+- Job cancellation and manual retry APIs
+- One-time and recurring schedule execution
+- General-purpose reconciliation between PostgreSQL and Redis
+- Actual email delivery and PDF generation
+- Image-processing handlers
+- OpenAPI / Swagger API documentation
+- Production account and API-key provisioning endpoints
+
+These extensions can build on the existing job-submission, dispatching, and worker-execution pipeline.
