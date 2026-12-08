@@ -405,18 +405,48 @@ Redis consumer groups track messages that have been delivered but not acknowledg
 
 QueuePilot supports reclaiming idle pending messages using Redis `XCLAIM`, allowing another worker to process a message left unacknowledged by a failed or unavailable consumer.
 
-### Verified dead-consumer recovery test
+### Verified live Docker worker-crash recovery
 
-The Testcontainers integration test verifies the following scenario:
+QueuePilot was tested with a live Docker worker termination to verify that an interrupted job could be recovered and successfully reprocessed by a replacement worker.
 
-1. Worker 1 reads a job message from the Redis consumer group.
-2. Worker 1 does not acknowledge the message.
-3. Worker 2 reclaims the pending message using `XCLAIM`.
-4. Worker 2 processes the job.
-5. The job reaches `SUCCEEDED` in PostgreSQL.
-6. The Redis message is acknowledged.
+**Demonstration scenario:**
 
-This verifies pending-message recovery through the consumer-group mechanism. It is an integration test, not a claim that a live Docker worker-container termination demonstration was completed.
+1. Started QueuePilot with a single worker container.
+2. Submitted a WEBHOOK job targeting `https://httpbin.org/delay/10`.
+3. Waited until the job entered the `RUNNING` state.
+4. Forcefully terminated the worker container using `docker kill` while the job was executing.
+5. Verified that the job remained in PostgreSQL with status `RUNNING` and `attemptCount: 1`.
+6. Started a replacement worker container.
+7. The lease recovery service detected the expired execution lease and recovered the abandoned job.
+8. The job was rescheduled through the outbox and Redis Streams.
+9. The replacement worker processed the job successfully.
+
+**Observed recovery log:**
+
+```text
+Recovered 1 expired job lease(s)
+```
+
+**Final job result:**
+
+| Metric | Observed result |
+|---|---|
+| Initial status | RUNNING |
+| Initial attempt count | 1 |
+| Worker termination | Successful |
+| Recovery | Successful |
+| Final attempt count | 2 |
+| Final HTTP status | 200 |
+| Webhook result | DELIVERED |
+| Final job status | SUCCEEDED |
+
+The job completed successfully on its second attempt after the original worker was terminated.
+
+This demonstrates PostgreSQL-backed job durability, expired-lease recovery, retry scheduling, outbox-based redispatch, and execution by a replacement worker.
+
+**Delivery semantics:** QueuePilot uses at-least-once processing. Worker recovery and retries can cause a job to execute more than once, so external side effects must be made idempotent where required.
+
+This integration test verifies Redis pending-message recovery independently of the live Docker worker-crash recovery demonstration documented above.
 
 ## Worker scaling
 
