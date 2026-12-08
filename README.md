@@ -1,8 +1,9 @@
+
 # QueuePilot
 
-A distributed job processing platform built with **Java 21, Spring Boot, PostgreSQL, and Redis Streams**, focused on reliable job submission, concurrent execution, retry handling, and worker crash recovery.
+A distributed job processing platform built with **Java 21, Spring Boot, PostgreSQL, and Redis Streams**, focused on reliable job submission, concurrent execution, retry handling, and worker recovery.
 
-PostgreSQL acts as the durable source of truth, while Redis Streams provides message transport between the publisher and distributed workers.
+PostgreSQL acts as the durable source of truth, while Redis Streams provides message transport between the transactional outbox publisher and distributed workers.
 
 ## Architecture
 
@@ -19,11 +20,10 @@ flowchart TD
     Handler[Job Handlers]
     Recovery[Lease Recovery Scheduler]
 
-    Client -->|POST /api/v1/jobs| API
+    Client -->|REST API| API
     API -->|Save job and event| DB
     DB --> Outbox
-    Publisher -->|Poll unpublished events| DB
-    Publisher -->|Publish events| Redis
+    Publisher -->|Publish pending events| Redis
     Redis --> Workers
     Workers --> Claim
     Claim --> DB
@@ -35,49 +35,76 @@ flowchart TD
 ### Job processing flow
 
 1. A client submits a job through the REST API using an API key.
-2. The API validates the request and persists the job.
+2. The API validates the request and persists the job in PostgreSQL.
 3. A corresponding outbox event is saved in the same database transaction.
 4. The outbox publisher publishes eligible events to Redis Streams.
 5. Worker containers consume messages through a Redis consumer group.
-6. Workers claim jobs using PostgreSQL row-level locking.
+6. Workers claim jobs using PostgreSQL row-level locking with `FOR UPDATE SKIP LOCKED`.
 7. Jobs are dispatched to their registered handlers.
 8. Execution results and attempt information are persisted in PostgreSQL.
 9. Retryable failures can be rescheduled through delayed outbox events.
-10. Expired execution leases are recovered so abandoned jobs can be attempted again.
+10. Worker heartbeats and lease renewal maintain active execution leases.
+11. The lease recovery service identifies expired execution leases and recovers abandoned jobs.
 
 ## Tech stack
 
 | Component | Technology |
 |---|---|
 | Language | Java 21 |
-| Backend | Spring Boot |
+| Backend | Spring Boot 4.1.2 |
 | Build | Maven |
 | Database | PostgreSQL 17 |
 | Message transport | Redis Streams |
 | Persistence | Spring Data JPA / Hibernate |
 | Database migrations | Flyway |
 | Authentication | API keys with SHA-256 hashing |
+| Rate limiting | Redis |
+| Metrics | Micrometer and Spring Boot Actuator |
 | Containerization | Docker and Docker Compose |
-| Testing | JUnit 5, Spring Boot Test, MockMvc |
+| Testing | JUnit 5, Spring Boot Test, MockMvc, Testcontainers |
+| CI | GitHub Actions |
 
 ## Implemented features
 
-- REST API for job submission
-- API-key authentication using the `X-API-Key` header
-- SHA-256 API-key hashing
-- Account-scoped job submission
-- Idempotent job submission
-- Transactional outbox pattern
-- Redis Streams publishing and consumer groups
-- Multiple worker containers
-- PostgreSQL-based concurrent job claiming
-- Persistent job-attempt tracking
-- Retry scheduling with exponential backoff
-- Worker lease expiration and crash recovery
-- Job execution result persistence
-- Registered EMAIL, PDF, and WEBHOOK handlers
+### Job management
+- REST API for job submission.
+- Retrieve individual jobs by ID.
+- Paginated job listing and status filtering.
+- Request validation and payload-size limits.
+- Account-scoped job submission.
+- Idempotent job submission.
+- API-key authentication using the `X-API-Key` header.
+- SHA-256 API-key hashing.
+- Redis-backed API-key rate limiting.
 
-### Handler behavior
+### Distributed processing
+- Transactional outbox pattern.
+- Redis Streams publishing and consumer groups.
+- Multiple worker containers.
+- PostgreSQL-based concurrent job claiming using `FOR UPDATE SKIP LOCKED`.
+- Persistent job-attempt tracking.
+- Claim tokens to protect job state from outdated execution attempts.
+- Worker heartbeats and execution lease renewal.
+- Graceful worker shutdown.
+- Pending-message recovery using Redis consumer-group mechanisms.
+
+### Reliability
+- Retry scheduling with exponential backoff.
+- Configurable maximum execution attempts.
+- Retryable and non-retryable failure handling.
+- Worker lease expiration and recovery.
+- Dead-letter handling through the terminal `DEAD` job status.
+- Idempotent handling of duplicate job submissions.
+- Transactional event publishing.
+
+### Observability
+- Spring Boot Actuator health endpoints.
+- Application information endpoint.
+- Protected metrics endpoint.
+- Custom job-submission and execution counters.
+- Job execution duration metrics.
+
+## Handler behavior
 
 | Handler | Current behavior |
 |---|---|
@@ -91,29 +118,39 @@ The webhook handler supports GET, POST, PUT, PATCH, and DELETE requests.
 
 ```text
 QueuePilot/
+├── .github/
+│   └── workflows/
+│       └── ci.yml
 ├── backend/
 │   ├── src/
 │   │   ├── main/
 │   │   │   ├── java/com/queuepilot/
 │   │   │   │   ├── config/
-│   │   │   │   ├── controller/
-│   │   │   │   ├── dto/
-│   │   │   │   ├── entity/
-│   │   │   │   ├── exception/
-│   │   │   │   ├── handler/
-│   │   │   │   ├── repository/
-│   │   │   │   ├── security/
-│   │   │   │   └── service/
-│   │   │   └── resources/
-│   │   │       └── db/migration/
-│   │   └── test/
+│   │   │   ├── controller/
+│   │   │   ├── dto/
+│   │   │   ├── entity/
+│   │   │   ├── exception/
+│   │   │   ├── handler/
+│   │   │   ├── metrics/
+│   │   │   ├── repository/
+│   │   │   ├── security/
+│   │   │   └── service/
+│   │   └── resources/
+│   │       └── db/migration/
+│   ├── src/test/
+│   ├── .mvn/
+│   ├── mvnw
 │   └── pom.xml
+├── benchmark-results/
 ├── docs/
 │   ├── architecture.md
 │   ├── reliability.md
 │   ├── api-design.md
 │   └── database-design.md
+├── scripts/
+│   └── benchmark.py
 ├── docker-compose.yml
+├── docker-compose.benchmark.yml
 ├── .env.example
 └── README.md
 ```
@@ -123,10 +160,11 @@ QueuePilot/
 ### Prerequisites
 
 - Java 21
-- Maven
 - Docker Desktop with Docker Compose
 - Git
 - OpenSSL and `sha256sum` for the local API-key provisioning example
+
+Docker is also required to run the Testcontainers integration tests.
 
 ### 1. Clone the repository
 
@@ -164,7 +202,15 @@ The deployment starts:
 
 Flyway applies database migrations during application startup.
 
-### 4. Verify the API
+### 4. Verify the deployment
+
+Check the running containers:
+
+```bash
+docker compose ps
+```
+
+Check the API health endpoint:
 
 ```bash
 curl -i http://localhost:8080/actuator/health
@@ -176,13 +222,15 @@ A successful response returns HTTP `200 OK`.
 
 ### Authentication
 
-Requests to the job submission endpoint require an API key:
+Requests to protected API endpoints require an API key:
 
 ```http
 X-API-Key: YOUR_API_KEY
 ```
 
 The application hashes the supplied key using SHA-256 and looks up the corresponding stored hash. Revoked and expired keys are rejected.
+
+The health endpoint is publicly accessible. Other protected endpoints, including application metrics, require API-key authentication.
 
 **Account and API-key provisioning:** A production account/API-key provisioning endpoint is not implemented. For local testing, an account and its hashed API key can be created directly in PostgreSQL.
 
@@ -233,6 +281,8 @@ The script:
 - Prints the raw key once for local use.
 
 Save the key securely. It cannot be recovered from the stored hash.
+
+Never commit or share the raw API key.
 
 ### 2. Submit a job
 
@@ -299,6 +349,7 @@ The optional `Idempotency-Key` header prevents duplicate job submissions within 
 - Repeating the same key with an equivalent request returns the existing job.
 - Reusing the same key with a different request returns HTTP `409 Conflict`.
 - The idempotency key is persisted with the job in PostgreSQL.
+- Concurrent duplicate submissions are protected through database-level coordination.
 
 ## Reliability and recovery
 
@@ -314,7 +365,11 @@ A publisher crash after publishing but before marking an event as published can 
 
 ### Concurrent job claiming
 
-Workers claim jobs through PostgreSQL transactions and row-level locking using `FOR UPDATE SKIP LOCKED`.
+Workers claim jobs through PostgreSQL transactions and row-level locking using:
+
+```sql
+FOR UPDATE SKIP LOCKED
+```
 
 A claim token associates an execution attempt with the worker that claimed it. This protects job state from updates made by outdated attempts.
 
@@ -323,57 +378,180 @@ A claim token associates an execution attempt with the worker that claimed it. T
 Retryable execution failures can be rescheduled using exponential backoff:
 
 - Initial delay: 5 seconds
+- Multiplier: 2
 - Maximum delay: 300 seconds
 
-Non-retryable failures are not automatically retried.
+Non-retryable failures bypass retry scheduling.
 
-### Worker crash recovery
+When the maximum number of attempts is exhausted, the job reaches the terminal `DEAD` status. The job's last error is retained in PostgreSQL.
 
-Jobs have execution leases. If a worker disappears while processing a job, its lease eventually expires.
+### Worker heartbeats and lease renewal
 
-The lease recovery service identifies expired running jobs, marks the affected attempt as timed out, and either schedules another attempt or marks the job as failed when the retry limit is exhausted.
+Workers periodically send heartbeats while executing jobs.
 
-### Verified crash-recovery demonstration
+Execution leases are renewed while the worker remains active. If a worker loses its lease, execution is prevented from incorrectly updating the job as a successful completion.
 
-QueuePilot was tested using three Docker worker containers.
+The lease recovery service identifies expired running jobs and makes them eligible for another attempt when retry policy permits.
 
-During the demonstration:
+### Graceful shutdown
 
-1. A worker claimed a job and began its first attempt.
-2. The worker container was terminated while processing.
-3. The execution lease expired.
-4. The recovery service marked the first attempt `TIMED_OUT`.
-5. Another worker claimed the job.
-6. The second attempt completed successfully.
+Workers support graceful shutdown.
 
-Observed database state:
+During shutdown, active processing is allowed to drain within the configured shutdown timeout. Heartbeats continue while active jobs are draining so that valid executions do not lose their leases prematurely.
 
-| Field | Result |
+### Redis pending-message recovery
+
+Redis consumer groups track messages that have been delivered but not acknowledged.
+
+QueuePilot supports reclaiming idle pending messages using Redis `XCLAIM`, allowing another worker to process a message left unacknowledged by a failed or unavailable consumer.
+
+### Verified dead-consumer recovery test
+
+The Testcontainers integration test verifies the following scenario:
+
+1. Worker 1 reads a job message from the Redis consumer group.
+2. Worker 1 does not acknowledge the message.
+3. Worker 2 reclaims the pending message using `XCLAIM`.
+4. Worker 2 processes the job.
+5. The job reaches `SUCCEEDED` in PostgreSQL.
+6. The Redis message is acknowledged.
+
+This verifies pending-message recovery through the consumer-group mechanism. It is an integration test, not a claim that a live Docker worker-container termination demonstration was completed.
+
+## Worker scaling
+
+QueuePilot supports running multiple worker containers independently of the API.
+
+Start three workers:
+
+```bash
+docker compose up -d --scale worker=3
+```
+
+Inspect worker logs:
+
+```bash
+docker compose logs -f worker
+```
+
+Each worker uses its own container identity while sharing PostgreSQL and Redis.
+
+## Benchmark results
+
+QueuePilot includes a reproducible worker-scaling benchmark.
+
+The benchmark compares one worker against three workers using the same workload configuration.
+
+### Results
+
+| Metric | 1 Worker | 3 Workers |
+|---|---:|---:|
+| Average throughput | 8.26 jobs/sec | 17.92 jobs/sec |
+| p50 latency | 10.43 sec | 1.17 sec |
+| p95 latency | 19.38 sec | 1.77 sec |
+| p99 latency | 20.33 sec | 1.94 sec |
+| Successful jobs | 900/900 | 900/900 |
+| Duplicate successful executions | 0 | 0 |
+
+The measured workload showed approximately **2.17x throughput** with three workers compared with one worker.
+
+### Benchmark methodology
+
+- Three benchmark runs per worker configuration.
+- 300 measured jobs per run.
+- 20 warm-up jobs per run.
+- 900 measured jobs for each worker configuration.
+- EMAIL handler used for the benchmark.
+- Maximum execution attempts set to one.
+- Throughput and p50, p95, and p99 latency recorded.
+- Worker IDs and execution attempts recorded.
+
+**Important:** The EMAIL handler currently validates the job payload; it does not send actual email. These results represent a lightweight job-processing validation workload, not real email delivery or a CPU-intensive workload. Performance results depend on the tested environment and workload.
+
+Run the benchmark using:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.benchmark.yml up -d --build --scale worker=1
+```
+
+The benchmark script is available at:
+
+```text
+scripts/benchmark.py
+```
+
+The recorded benchmark reports are stored in:
+
+```text
+benchmark-results/
+```
+
+## Observability
+
+QueuePilot exposes Spring Boot Actuator endpoints.
+
+| Endpoint | Access |
 |---|---|
-| First attempt | TIMED_OUT |
-| Second attempt | SUCCEEDED |
-| Final job status | SUCCEEDED |
-| Attempt count | 2 |
-| Worker containers involved | 2 different workers |
+| `/actuator/health` | Public |
+| `/actuator/info` | API key required |
+| `/actuator/metrics` | API key required |
 
-This demonstrates recovery from a worker container failure without losing the persisted job.
+Custom Micrometer metrics include:
+
+- `queuepilot.jobs.submitted`
+- `queuepilot.jobs.executions`
+- `queuepilot.jobs.execution.duration`
+
+Execution metrics include outcome tags to distinguish successful and unsuccessful executions.
+
+Prometheus/Grafana dashboards and a dedicated monitoring UI are not currently included.
 
 ## Testing
 
-Run the test suite from the backend directory:
+Run the complete verification suite from the backend directory:
 
 ```bash
 cd backend
-mvn test
+./mvnw clean verify
 ```
 
-The tests cover API authentication, job submission, idempotency, persistence, and core processing behavior.
+Docker must be running because integration tests use Testcontainers.
 
-**Latest verified test result:** 72 tests passed, with zero failures, zero errors, and zero skipped tests.
+### Test coverage
 
-### Verified live execution
+The test suite covers:
 
-A live API submission was also tested against the Docker deployment.
+- API-key authentication.
+- Request validation and payload-size limits.
+- Job submission and retrieval.
+- Idempotency and concurrent duplicate submissions.
+- API-key rate limiting.
+- Transactional outbox publishing.
+- Redis Streams message consumption.
+- Concurrent processing across multiple workers.
+- Pending-message recovery using `XCLAIM`.
+- Job claiming and claim-token validation.
+- Retry scheduling and retry exhaustion.
+- Dead-letter job status handling.
+- Lease recovery and lease renewal.
+- Worker heartbeat behavior.
+- Graceful worker shutdown.
+- PostgreSQL and Redis integration.
+
+**Latest verified test result:**
+
+| Result | Count |
+|---|---:|
+| Tests run | 104 |
+| Failures | 0 |
+| Errors | 0 |
+| Skipped | 0 |
+
+The full Maven verification completed successfully.
+
+### Verified live API execution
+
+A live API submission was tested against the Docker deployment.
 
 Observed result:
 
@@ -392,36 +570,39 @@ The job and its successful attempt were confirmed directly in PostgreSQL.
 
 The following capabilities are not yet implemented:
 
-- Production account and API-key provisioning workflow
-- Web-based monitoring dashboard
-- Actual email delivery
-- Actual PDF generation
-- Recurring schedule execution
-- Worker heartbeat and lease renewal
-- Administrative job cancellation and manual retry endpoints
+- Production account and API-key provisioning workflow.
+- Web-based monitoring dashboard.
+- Actual email delivery integration.
+- Actual PDF generation.
+- Recurring schedule execution.
+- Administrative job cancellation and manual retry endpoints.
+- Prometheus/Grafana monitoring stack.
 
 The database contains schema structures intended to support some future functionality. Their presence does not mean the corresponding application workflows are implemented.
 
 ## Roadmap
 
-- [ ] Add secure account and API-key provisioning
-- [ ] Build a job monitoring dashboard
-- [ ] Add operational metrics and observability
-- [ ] Implement recurring schedule execution
-- [ ] Add worker heartbeat and lease renewal
-- [ ] Add administrative job management APIs
-- [ ] Implement real email and PDF processing integrations
+- [ ] Add secure account and API-key provisioning.
+- [ ] Build a job monitoring dashboard.
+- [ ] Implement recurring schedule execution.
+- [ ] Add administrative job management APIs.
+- [ ] Implement real email and PDF processing integrations.
+- [ ] Add a Prometheus/Grafana monitoring stack.
 
 ## Design goals
 
 QueuePilot explores practical distributed-systems concepts:
 
-- Durable job persistence
-- Transactional event publishing
-- Message-driven processing
-- Concurrent worker execution
-- Retry and failure handling
-- Lease-based recovery
-- Containerized horizontal worker scaling
+- Durable job persistence.
+- Transactional event publishing.
+- Message-driven processing.
+- Concurrent worker execution.
+- Retry and failure handling.
+- Lease-based recovery.
+- Worker heartbeats and graceful shutdown.
+- Dead-consumer recovery.
+- Idempotent job submission.
+- Containerized horizontal worker scaling.
+- Integration and concurrency testing.
 
 The goal is to build a reliable, extensible foundation for asynchronous job processing while keeping PostgreSQL as the source of truth.
