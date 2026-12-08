@@ -18,6 +18,31 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: queuepilot_test
+          POSTGRES_USER: queuepilot
+          POSTGRES_PASSWORD: queuepilot_test_password
+        ports:
+          - 5434:5432
+        options: >-
+          --health-cmd "pg_isready -U queuepilot -d queuepilot_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
