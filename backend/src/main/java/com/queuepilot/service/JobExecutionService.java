@@ -4,6 +4,7 @@ package com.queuepilot.service;
 import com.queuepilot.entity.Job;
 import com.queuepilot.handler.JobHandler;
 import com.queuepilot.handler.JobHandlerRegistry;
+import com.queuepilot.metrics.JobMetrics;
 
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.TaskScheduler;
@@ -25,6 +26,7 @@ public class JobExecutionService {
     private final JobExecutionResultService jobExecutionResultService;
     private final JobLeaseRenewalService jobLeaseRenewalService;
     private final TaskScheduler taskScheduler;
+    private final JobMetrics jobMetrics;
 
     @Value("${queuepilot.worker.lease-duration:PT5M}")
     private Duration leaseDuration = Duration.ofMinutes(5);
@@ -37,13 +39,15 @@ public class JobExecutionService {
             JobHandlerRegistry jobHandlerRegistry,
             JobExecutionResultService jobExecutionResultService,
             JobLeaseRenewalService jobLeaseRenewalService,
-            TaskScheduler taskScheduler
+            TaskScheduler taskScheduler,
+            JobMetrics jobMetrics
     ) {
         this.jobClaimService = jobClaimService;
         this.jobHandlerRegistry = jobHandlerRegistry;
         this.jobExecutionResultService = jobExecutionResultService;
         this.jobLeaseRenewalService = jobLeaseRenewalService;
         this.taskScheduler = taskScheduler;
+        this.jobMetrics = jobMetrics;
     }
 
     public JobExecutionOutcome executeJob(UUID jobId, String workerId) {
@@ -59,6 +63,8 @@ public class JobExecutionService {
         if (claimedJob.isEmpty()) {
             return JobExecutionOutcome.NOT_CLAIMED;
         }
+
+        long executionStartedAt = System.nanoTime();
 
         Job job = claimedJob.get();
         UUID claimToken = job.getClaimToken();
@@ -90,6 +96,7 @@ public class JobExecutionService {
             cancelHeartbeat(heartbeatTask);
 
             if (leaseLost.get()) {
+                recordExecution("lease_lost", executionStartedAt);
                 return JobExecutionOutcome.LEASE_LOST;
             }
 
@@ -99,12 +106,15 @@ public class JobExecutionService {
                     exception
             );
 
+            recordExecution("failed", executionStartedAt);
+
             return JobExecutionOutcome.FAILED;
         }
 
         cancelHeartbeat(heartbeatTask);
 
         if (leaseLost.get()) {
+            recordExecution("lease_lost", executionStartedAt);
             return JobExecutionOutcome.LEASE_LOST;
         }
 
@@ -114,7 +124,15 @@ public class JobExecutionService {
                 result
         );
 
+        recordExecution("succeeded", executionStartedAt);
+
         return JobExecutionOutcome.SUCCEEDED;
+    }
+
+    private void recordExecution(String outcome, long startedAt) {
+        long durationNanos = System.nanoTime() - startedAt;
+
+        jobMetrics.recordExecution(outcome, durationNanos);
     }
 
     private ScheduledFuture<?> startHeartbeat(

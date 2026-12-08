@@ -4,12 +4,11 @@ package com.queuepilot.service;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
-import java.time.Instant;
-
 import com.queuepilot.dto.request.JobSubmissionRequest;
 import com.queuepilot.entity.Account;
 import com.queuepilot.entity.Job;
 import com.queuepilot.entity.OutboxEvent;
+import com.queuepilot.metrics.JobMetrics;
 import com.queuepilot.repository.AccountRepository;
 import com.queuepilot.repository.JobRepository;
 import com.queuepilot.repository.OutboxEventRepository;
@@ -19,8 +18,11 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.PreparedStatementCallback;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.web.server.ResponseStatusException;
 
+import java.time.Instant;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
@@ -37,19 +39,22 @@ public class JobSubmissionService {
     private final OutboxEventRepository outboxEventRepository;
     private final JdbcTemplate jdbcTemplate;
     private final ObjectMapper objectMapper;
+    private final JobMetrics jobMetrics;
 
     public JobSubmissionService(
             JobRepository jobRepository,
             AccountRepository accountRepository,
             OutboxEventRepository outboxEventRepository,
             JdbcTemplate jdbcTemplate,
-            ObjectMapper objectMapper
+            ObjectMapper objectMapper,
+            JobMetrics jobMetrics
     ) {
         this.jobRepository = jobRepository;
         this.accountRepository = accountRepository;
         this.outboxEventRepository = outboxEventRepository;
         this.jdbcTemplate = jdbcTemplate;
         this.objectMapper = objectMapper;
+        this.jobMetrics = jobMetrics;
     }
 
     @Transactional
@@ -100,7 +105,10 @@ public class JobSubmissionService {
                         && existingJob.getPriority() == priority
                         && existingJob.getMaxAttempts() == maxAttempts
                         && existingJob.getTimeoutSeconds() == timeoutSeconds
-                        && availabilityMatches(existingJob, request.availableAt());
+                        && availabilityMatches(
+                                existingJob,
+                                request.availableAt()
+                        );
 
                 if (!equivalent) {
                     throw new ResponseStatusException(
@@ -109,6 +117,7 @@ public class JobSubmissionService {
                     );
                 }
 
+                // Idempotent replay: do not count as a new submission.
                 return existingJob;
             }
         }
@@ -139,7 +148,25 @@ public class JobSubmissionService {
 
         outboxEventRepository.save(event);
 
+        // Count only if the transaction successfully commits.
+        recordSubmissionAfterCommit();
+
         return job;
+    }
+
+    private void recordSubmissionAfterCommit() {
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(
+                    new TransactionSynchronization() {
+                        @Override
+                        public void afterCommit() {
+                            jobMetrics.recordSubmission();
+                        }
+                    }
+            );
+        } else {
+            jobMetrics.recordSubmission();
+        }
     }
 
     private void validatePayload(Map<String, Object> payload) {
@@ -200,20 +227,23 @@ public class JobSubmissionService {
     }
 
     private boolean availabilityMatches(
-        Job existingJob,
-        Instant requestedAvailableAt
-        ) {
+            Job existingJob,
+            Instant requestedAvailableAt
+    ) {
         Instant existingAvailableAt = existingJob.getAvailableAt();
 
         if (requestedAvailableAt != null) {
-                return Objects.equals(existingAvailableAt, requestedAvailableAt);
+            return Objects.equals(
+                    existingAvailableAt,
+                    requestedAvailableAt
+            );
         }
 
         // A request without availableAt means immediate execution,
         // so it must not match a job scheduled for the future.
         return existingAvailableAt != null
                 && !existingAvailableAt.isAfter(Instant.now());
-        }
+    }
 
     private int resolvePriority(String priority) {
         if (priority == null || priority.isBlank()) {

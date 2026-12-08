@@ -6,6 +6,7 @@ import static org.mockito.Mockito.doReturn;
 import com.queuepilot.entity.Job;
 import com.queuepilot.handler.JobHandler;
 import com.queuepilot.handler.JobHandlerRegistry;
+import com.queuepilot.metrics.JobMetrics;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -28,6 +29,7 @@ import java.util.concurrent.ScheduledFuture;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 
 import static org.mockito.Mockito.doAnswer;
@@ -58,6 +60,9 @@ class JobExecutionServiceTest {
 
     @Mock
     private Job job;
+
+    @Mock
+    private JobMetrics jobMetrics;
 
     @Mock
     private ScheduledFuture<?> heartbeatFuture;
@@ -91,7 +96,7 @@ class JobExecutionServiceTest {
                 .thenReturn(jobHandler);
     }
 
-        private void stubHeartbeatScheduler() {
+    private void stubHeartbeatScheduler() {
         doReturn(heartbeatFuture)
                 .when(taskScheduler)
                 .scheduleAtFixedRate(
@@ -99,7 +104,7 @@ class JobExecutionServiceTest {
                         any(Instant.class),
                         any(Duration.class)
                 );
-        }
+    }
 
     @Test
     void shouldExecuteJobAndMarkItSucceeded() throws Exception {
@@ -129,6 +134,11 @@ class JobExecutionServiceTest {
 
         verify(jobExecutionResultService, never())
                 .markFailed(any(), any(), any());
+
+        verify(jobMetrics).recordExecution(
+                eq("succeeded"),
+                anyLong()
+        );
 
         verify(heartbeatFuture).cancel(false);
     }
@@ -163,6 +173,11 @@ class JobExecutionServiceTest {
         verify(jobExecutionResultService, never())
                 .markSucceeded(any(), any(), any());
 
+        verify(jobMetrics).recordExecution(
+                eq("failed"),
+                anyLong()
+        );
+
         verify(heartbeatFuture).cancel(false);
     }
 
@@ -196,6 +211,9 @@ class JobExecutionServiceTest {
 
         verify(jobExecutionResultService, never())
                 .markFailed(any(), any(), any());
+
+        verify(jobMetrics, never())
+                .recordExecution(any(), anyLong());
     }
 
     @Test
@@ -223,6 +241,11 @@ class JobExecutionServiceTest {
 
         verify(jobExecutionResultService, never())
                 .markSucceeded(any(), any(), any());
+
+        verify(jobMetrics).recordExecution(
+                eq("failed"),
+                anyLong()
+        );
 
         verify(heartbeatFuture).cancel(false);
     }
@@ -303,6 +326,11 @@ class JobExecutionServiceTest {
 
         verify(jobExecutionResultService, never())
                 .markFailed(any(), any(), any());
+
+        verify(jobMetrics).recordExecution(
+                eq("lease_lost"),
+                anyLong()
+        );
 
         verify(heartbeatFuture).cancel(false);
     }
