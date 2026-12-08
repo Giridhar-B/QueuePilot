@@ -1,5 +1,6 @@
-
 # QueuePilot
+
+[![QueuePilot CI](https://github.com/Giridhar-B/QueuePilot/actions/workflows/ci.yml/badge.svg)](https://github.com/Giridhar-B/QueuePilot/actions/workflows/ci.yml)
 
 A distributed job processing platform built with **Java 21, Spring Boot, PostgreSQL, and Redis Streams**, focused on reliable job submission, concurrent execution, retry handling, and worker recovery.
 
@@ -67,6 +68,7 @@ flowchart TD
 ## Implemented features
 
 ### Job management
+
 - REST API for job submission.
 - Retrieve individual jobs by ID.
 - Paginated job listing and status filtering.
@@ -78,6 +80,7 @@ flowchart TD
 - Redis-backed API-key rate limiting.
 
 ### Distributed processing
+
 - Transactional outbox pattern.
 - Redis Streams publishing and consumer groups.
 - Multiple worker containers.
@@ -89,6 +92,7 @@ flowchart TD
 - Pending-message recovery using Redis consumer-group mechanisms.
 
 ### Reliability
+
 - Retry scheduling with exponential backoff.
 - Configurable maximum execution attempts.
 - Retryable and non-retryable failure handling.
@@ -98,6 +102,7 @@ flowchart TD
 - Transactional event publishing.
 
 ### Observability
+
 - Spring Boot Actuator health endpoints.
 - Application information endpoint.
 - Protected metrics endpoint.
@@ -126,18 +131,18 @@ QueuePilot/
 │   │   ├── main/
 │   │   │   ├── java/com/queuepilot/
 │   │   │   │   ├── config/
-│   │   │   ├── controller/
-│   │   │   ├── dto/
-│   │   │   ├── entity/
-│   │   │   ├── exception/
-│   │   │   ├── handler/
-│   │   │   ├── metrics/
-│   │   │   ├── repository/
-│   │   │   ├── security/
-│   │   │   └── service/
-│   │   └── resources/
-│   │       └── db/migration/
-│   ├── src/test/
+│   │   │   │   ├── controller/
+│   │   │   │   ├── dto/
+│   │   │   │   ├── entity/
+│   │   │   │   ├── exception/
+│   │   │   │   ├── handler/
+│   │   │   │   ├── metrics/
+│   │   │   │   ├── repository/
+│   │   │   │   ├── security/
+│   │   │   │   └── service/
+│   │   │   └── resources/
+│   │   │       └── db/migration/
+│   │   └── test/
 │   ├── .mvn/
 │   ├── mvnw
 │   └── pom.xml
@@ -146,7 +151,9 @@ QueuePilot/
 │   ├── architecture.md
 │   ├── reliability.md
 │   ├── api-design.md
-│   └── database-design.md
+│   ├── database-design.md
+│   ├── benchmark-analysis.md
+│   └── live-crash-recovery.md
 ├── scripts/
 │   └── benchmark.py
 ├── docker-compose.yml
@@ -342,6 +349,8 @@ The UUID and timestamp are illustrative. `202 Accepted` confirms that the job wa
 
 Defaults include NORMAL priority, 3 maximum attempts, and a 300-second timeout.
 
+The `timeoutSeconds` field is part of the job configuration. The current webhook handler uses a fixed 15-second HTTP request timeout; per-job HTTP timeout enforcement is not yet implemented.
+
 ### Idempotency
 
 The optional `Idempotency-Key` header prevents duplicate job submissions within the same account.
@@ -498,23 +507,57 @@ The measured workload showed approximately **2.17x throughput** with three worke
 
 **Important:** The EMAIL handler currently validates the job payload; it does not send actual email. These results represent a lightweight job-processing validation workload, not real email delivery or a CPU-intensive workload. Performance results depend on the tested environment and workload.
 
-Run the benchmark using:
+### Test environment and limitations
+
+All six benchmark runs were performed on the same machine:
+
+- CPU: Intel Core i7-1360P (13th Gen).
+- Physical RAM: 15.69 GB.
+- Docker allocation: 16 CPUs and approximately 7.6 GiB RAM.
+
+Both worker configurations ran on a single Docker host. These results do not measure multi-host networking or cross-machine coordination.
+
+The single-worker result of 8.26 jobs/sec is an observed result for this specific workload and environment, not a fixed worker capacity. The benchmark did not isolate individual database, Redis, polling, or resource-contention bottlenecks.
+
+### Reproducing the benchmark
+
+Start the application with one worker:
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.benchmark.yml up -d --build --scale worker=1
 ```
 
-The benchmark script is available at:
+Run the benchmark three times, using a unique run ID each time:
 
-```text
-scripts/benchmark.py
+```bash
+python scripts/benchmark.py single-worker-1
+python scripts/benchmark.py single-worker-2
+python scripts/benchmark.py single-worker-3
 ```
+
+Scale to three workers:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.benchmark.yml up -d --scale worker=3
+```
+
+Run three more times:
+
+```bash
+python scripts/benchmark.py three-workers-1
+python scripts/benchmark.py three-workers-2
+python scripts/benchmark.py three-workers-3
+```
+
+Each benchmark run submits 20 warm-up jobs and 300 measured jobs. The script records the results in PostgreSQL and reports the benchmark metrics.
 
 The recorded benchmark reports are stored in:
 
 ```text
 benchmark-results/
 ```
+
+**Note:** These commands submit real jobs to the running application. Use unique run IDs and allow each run to complete before starting another.
 
 ## Observability
 
