@@ -455,7 +455,9 @@ This demonstrates PostgreSQL-backed job durability, expired-lease recovery, retr
 
 **Delivery semantics:** QueuePilot uses at-least-once processing. Worker recovery and retries can cause a job to execute more than once, so external side effects must be made idempotent where required.
 
-This integration test verifies Redis pending-message recovery independently of the live Docker worker-crash recovery demonstration documented above.
+Redis pending-message recovery (`XCLAIM`) is verified separately by a Testcontainers integration test.
+
+For the detailed procedure and observed results, see [Live Docker Worker-Crash Recovery](docs/live-crash-recovery.md).
 
 ## Worker scaling
 
@@ -505,6 +507,8 @@ The measured workload showed approximately **2.17x throughput** with three worke
 - Throughput and p50, p95, and p99 latency recorded.
 - Worker IDs and execution attempts recorded.
 
+Latency is measured from job submission to completion, including time spent waiting in the queue.
+
 **Important:** The EMAIL handler currently validates the job payload; it does not send actual email. These results represent a lightweight job-processing validation workload, not real email delivery or a CPU-intensive workload. Performance results depend on the tested environment and workload.
 
 ### Test environment and limitations
@@ -518,6 +522,8 @@ All six benchmark runs were performed on the same machine:
 Both worker configurations ran on a single Docker host. These results do not measure multi-host networking or cross-machine coordination.
 
 The single-worker result of 8.26 jobs/sec is an observed result for this specific workload and environment, not a fixed worker capacity. The benchmark did not isolate individual database, Redis, polling, or resource-contention bottlenecks.
+
+For detailed benchmark methodology, calculations, and results, see [Benchmark Analysis](docs/benchmark-analysis.md).
 
 ### Reproducing the benchmark
 
