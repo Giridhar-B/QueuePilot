@@ -12,25 +12,27 @@ PostgreSQL acts as the durable source of truth, while Redis Streams provides mes
 flowchart TD
     Client[API Client]
     API[Spring Boot API]
-    DB[(PostgreSQL)]
-    Outbox[Transactional Outbox]
+
+    subgraph PG[PostgreSQL]
+        Jobs[(Jobs, attempts, leases)]
+        Outbox[(Outbox events)]
+    end
+
     Publisher[Outbox Publisher]
     Redis[(Redis Streams)]
     Workers[Worker Containers]
-    Claim[Job Claim Service]
     Handler[Job Handlers]
     Recovery[Lease Recovery Scheduler]
 
     Client -->|REST API| API
-    API -->|Save job and event| DB
-    DB --> Outbox
-    Publisher -->|Publish pending events| Redis
-    Redis --> Workers
-    Workers --> Claim
-    Claim --> DB
+    API -->|Save job and event in one transaction| PG
+    Outbox -->|Poll unpublished events| Publisher
+    Publisher -->|Publish events| Redis
+    Redis -->|Consumer group| Workers
+    Workers -->|Claim jobs using SKIP LOCKED| Jobs
     Workers --> Handler
-    Handler -->|Persist execution result| DB
-    Recovery -->|Recover expired jobs| DB
+    Workers -->|Persist results, attempts and heartbeats| Jobs
+    Recovery -->|Recover expired leases and schedule retries| PG
 ```
 
 ### Job processing flow
@@ -73,10 +75,11 @@ flowchart TD
 - Retrieve individual jobs by ID.
 - Paginated job listing and status filtering.
 - Request validation and payload-size limits.
-- Account-scoped job submission.
-- Idempotent job submission.
+- Account-scoped job submission and retrieval.
+- Idempotent job submission using the `Idempotency-Key` header.
 - API-key authentication using the `X-API-Key` header.
 - SHA-256 API-key hashing.
+- API-key expiration and revocation validation.
 - Redis-backed API-key rate limiting.
 
 ### Distributed processing
@@ -97,9 +100,10 @@ flowchart TD
 - Configurable maximum execution attempts.
 - Retryable and non-retryable failure handling.
 - Worker lease expiration and recovery.
-- Dead-letter handling through the terminal `DEAD` job status.
+- Terminal `DEAD` job status when attempts are exhausted or a failure is non-retryable.
 - Idempotent handling of duplicate job submissions.
 - Transactional event publishing.
+- At-least-once processing semantics.
 
 ### Observability
 
@@ -108,6 +112,7 @@ flowchart TD
 - Protected metrics endpoint.
 - Custom job-submission and execution counters.
 - Job execution duration metrics.
+- Execution outcome tags for distinguishing successful and unsuccessful executions.
 
 ## Handler behavior
 
@@ -235,9 +240,15 @@ Requests to protected API endpoints require an API key:
 X-API-Key: YOUR_API_KEY
 ```
 
-The application hashes the supplied key using SHA-256 and looks up the corresponding stored hash. Revoked and expired keys are rejected.
+The application hashes the supplied key using SHA-256 and looks up the corresponding stored hash.
 
-The health endpoint is publicly accessible. Other protected endpoints, including application metrics, require API-key authentication.
+The following conditions are rejected:
+
+- Missing or invalid API keys.
+- Revoked API keys.
+- Expired API keys.
+
+The health endpoint is publicly accessible. Other protected endpoints, including application information and metrics, require API-key authentication.
 
 **Account and API-key provisioning:** A production account/API-key provisioning endpoint is not implemented. For local testing, an account and its hashed API key can be created directly in PostgreSQL.
 
@@ -336,6 +347,22 @@ The API returns HTTP `202 Accepted` with job information:
 
 The UUID and timestamp are illustrative. `202 Accepted` confirms that the job was accepted for processing, not that execution has completed.
 
+### Supported API endpoints
+
+| Method | Endpoint | Description |
+|---|---|---|
+| POST | `/api/v1/jobs` | Submit a job |
+| GET | `/api/v1/jobs/{jobId}` | Retrieve a job by ID |
+| GET | `/api/v1/jobs` | Retrieve a paginated, account-scoped job list |
+
+The job-list endpoint supports:
+
+- `page`: Page number, default `0`.
+- `size`: Page size, default `20`, maximum `100`.
+- `status`: Optional job-status filter.
+
+Results are ordered by creation time in descending order.
+
 ### Supported request fields
 
 | Field | Description |
@@ -359,6 +386,15 @@ The optional `Idempotency-Key` header prevents duplicate job submissions within 
 - Reusing the same key with a different request returns HTTP `409 Conflict`.
 - The idempotency key is persisted with the job in PostgreSQL.
 - Concurrent duplicate submissions are protected through database-level coordination.
+
+### Relevant error responses
+
+| HTTP status | Meaning |
+|---|---|
+| `401 Unauthorized` | Missing, invalid, expired, or revoked API key |
+| `409 Conflict` | Idempotency key reused with a different request |
+| `429 Too Many Requests` | API-key rate limit exceeded; response includes `Retry-After` |
+| `503 Service Unavailable` | API-key validation cannot be completed because of a database failure |
 
 ## Reliability and recovery
 
@@ -386,13 +422,22 @@ A claim token associates an execution attempt with the worker that claimed it. T
 
 Retryable execution failures can be rescheduled using exponential backoff:
 
-- Initial delay: 5 seconds
-- Multiplier: 2
-- Maximum delay: 300 seconds
+```text
+delay = min(5 × 2^(attemptNumber - 1), 300) seconds
+```
+
+This gives the following initial retry delays:
+
+- First retry: 5 seconds
+- Second retry: 10 seconds
+- Third retry: 20 seconds
+- Subsequent retries continue doubling, up to 300 seconds.
 
 Non-retryable failures bypass retry scheduling.
 
-When the maximum number of attempts is exhausted, the job reaches the terminal `DEAD` status. The job's last error is retained in PostgreSQL.
+When the maximum number of attempts is exhausted, the job reaches the terminal `DEAD` status. Non-retryable failures can also transition directly to `DEAD`. The job's last error is retained in PostgreSQL.
+
+The `DEAD` status represents application-level dead-letter handling. A separate Redis dead-letter stream is not implemented.
 
 ### Worker heartbeats and lease renewal
 
@@ -453,7 +498,11 @@ The job completed successfully on its second attempt after the original worker w
 
 This demonstrates PostgreSQL-backed job durability, expired-lease recovery, retry scheduling, outbox-based redispatch, and execution by a replacement worker.
 
-**Delivery semantics:** QueuePilot uses at-least-once processing. Worker recovery and retries can cause a job to execute more than once, so external side effects must be made idempotent where required.
+**Delivery semantics and external side effects:**
+
+QueuePilot uses at-least-once processing. During worker failure, the original external request may already have reached its destination before the worker is terminated. Consequently, a retry can cause the external side effect to occur more than once.
+
+The live webhook demonstration validates job recovery, but does not establish exactly-once webhook delivery. External integrations should use idempotency mechanisms where duplicate side effects are unacceptable.
 
 Redis pending-message recovery (`XCLAIM`) is verified separately by a Testcontainers integration test.
 
@@ -477,6 +526,8 @@ docker compose logs -f worker
 
 Each worker uses its own container identity while sharing PostgreSQL and Redis.
 
+Worker containers run independently, while PostgreSQL coordinates job claiming and Redis Streams provides message transport.
+
 ## Benchmark results
 
 QueuePilot includes a reproducible worker-scaling benchmark.
@@ -494,7 +545,9 @@ The benchmark compares one worker against three workers using the same workload 
 | Successful jobs | 900/900 | 900/900 |
 | Duplicate successful executions | 0 | 0 |
 
-The measured workload showed approximately **2.17x throughput** with three workers compared with one worker.
+The measured workload showed approximately **2.17x throughput** with three workers compared with one worker, corresponding to approximately **72.4% scaling efficiency** relative to a theoretical 3x throughput increase.
+
+The p95 latency was approximately 90.9% lower in the three-worker configuration.
 
 ### Benchmark methodology
 
@@ -507,9 +560,15 @@ The measured workload showed approximately **2.17x throughput** with three worke
 - Throughput and p50, p95, and p99 latency recorded.
 - Worker IDs and execution attempts recorded.
 
-Latency is measured from job submission to completion, including time spent waiting in the queue.
+Jobs are submitted in a burst for each run. The benchmark measures how quickly the worker configuration drains the submitted workload.
 
-**Important:** The EMAIL handler currently validates the job payload; it does not send actual email. These results represent a lightweight job-processing validation workload, not real email delivery or a CPU-intensive workload. Performance results depend on the tested environment and workload.
+Latency is measured from job creation to job completion using PostgreSQL timestamps. It includes both time spent waiting in the queue and job-processing time.
+
+Throughput is calculated using the number of successfully completed jobs divided by the elapsed interval from the earliest successful job's creation to the latest successful job's completion.
+
+Percentiles are calculated from the measured job latencies.
+
+**Important:** The EMAIL handler currently validates the job payload; it does not send actual email. These results represent a lightweight job-processing validation workload, not real email delivery or a CPU-intensive workload. The latency improvement reflects faster processing of the queued workload and should not be interpreted as a reduction in handler execution time alone.
 
 ### Test environment and limitations
 
@@ -656,6 +715,11 @@ The following capabilities are not yet implemented:
 - Recurring schedule execution.
 - Administrative job cancellation and manual retry endpoints.
 - Prometheus/Grafana monitoring stack.
+- Per-job timeout enforcement.
+
+The webhook handler currently uses a fixed 15-second HTTP request timeout. The `timeoutSeconds` job field does not yet control the actual execution timeout.
+
+The application uses a terminal `DEAD` job status for exhausted or non-retryable jobs; a separate Redis dead-letter stream is not implemented.
 
 The database contains schema structures intended to support some future functionality. Their presence does not mean the corresponding application workflows are implemented.
 
@@ -667,6 +731,7 @@ The database contains schema structures intended to support some future function
 - [ ] Add administrative job management APIs.
 - [ ] Implement real email and PDF processing integrations.
 - [ ] Add a Prometheus/Grafana monitoring stack.
+- [ ] Implement per-job timeout enforcement.
 
 ## Design goals
 
@@ -683,5 +748,6 @@ QueuePilot explores practical distributed-systems concepts:
 - Idempotent job submission.
 - Containerized horizontal worker scaling.
 - Integration and concurrency testing.
+- Observability through application metrics.
 
 The goal is to build a reliable, extensible foundation for asynchronous job processing while keeping PostgreSQL as the source of truth.

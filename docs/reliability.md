@@ -18,8 +18,11 @@ Its reliability mechanisms include:
 - Idempotent job submission using client-provided idempotency keys.
 - Pending-message recovery using Redis `XCLAIM`.
 - Graceful worker shutdown with in-flight job draining.
+- Terminal `DEAD` status for exhausted or non-retryable jobs.
 
-QueuePilot provides **at-least-once job execution semantics**. It does not guarantee exactly-once execution of external side effects.
+QueuePilot provides **at-least-once job processing semantics**. It does not guarantee exactly-once execution of external side effects.
+
+PostgreSQL determines whether a job is eligible for execution. Redis messages act as notifications that work may be available.
 
 ## 2. Job Lifecycle
 
@@ -45,7 +48,7 @@ The typical execution flow is:
 7. The worker executes the appropriate handler.
 8. The job is marked `SUCCEEDED`, scheduled for retry, or moved to `DEAD`, depending on the result.
 
-PostgreSQL determines whether a job is eligible for execution. Redis messages act as notifications that work may be available.
+PostgreSQL determines whether a job is eligible for execution. Receiving a Redis message does not independently authorize a worker to execute a job.
 
 ## 3. Retry Mechanism
 
@@ -57,7 +60,8 @@ When a retryable execution fails:
 2. The system checks whether the job has remaining attempts.
 3. If attempts remain, the job transitions to `RETRY_WAIT`.
 4. A `JOB_RETRY_SCHEDULED` outbox event is created.
-5. The job becomes eligible for execution when its next availability time is reached.
+5. The outbox publisher publishes the event to Redis Streams.
+6. The job becomes eligible for another execution when its next availability time is reached.
 
 The retry delay uses exponential backoff:
 
@@ -72,17 +76,29 @@ The configured policy uses:
 - Maximum delay: 300 seconds.
 - Jitter: Not implemented.
 
-A `NonRetryableJobException` bypasses the retry process and causes the job to enter the terminal `DEAD` state.
+The initial retry delays are:
 
-When the configured retry attempts are exhausted, the job is also moved to `DEAD`, with its last error retained for inspection.
+| Retry attempt | Delay |
+|---|---:|
+| 1 | 5 seconds |
+| 2 | 10 seconds |
+| 3 | 20 seconds |
+| 4 | 40 seconds |
+| Subsequent retries | Doubles up to 300 seconds |
+
+A `NonRetryableJobException` bypasses the normal retry process and causes the job to enter the terminal `DEAD` state.
+
+When the configured maximum number of attempts is exhausted, the job is also moved to `DEAD`, with its last error retained in PostgreSQL.
+
+The `DEAD` status represents application-level dead-letter handling. A separate Redis dead-letter stream is not implemented.
 
 ## 4. Worker Failure Recovery
 
 Workers may fail while processing jobs because of container termination, process crashes, machine failures, or unexpected runtime errors.
 
-QueuePilot uses database-backed leases and worker heartbeats to detect jobs that are no longer being actively processed.
+QueuePilot uses database-backed leases and worker heartbeats to detect jobs whose workers are no longer maintaining execution ownership.
 
-### Lease-based recovery
+### 4.1 Lease-based Recovery
 
 When a worker claims a job:
 
@@ -90,22 +106,24 @@ When a worker claims a job:
 2. The system records the worker's claim information and lease expiration.
 3. The worker periodically renews its lease through heartbeats while processing.
 4. If the worker stops renewing the lease, the lease eventually expires.
-5. A recovery process identifies jobs with expired leases.
-6. The expired execution is recovered and the job is made eligible for another attempt, subject to its retry policy.
-7. The retry is scheduled through the transactional outbox and published to Redis Streams.
+5. The recovery process identifies jobs with expired leases.
+6. The expired execution is recovered, and the job is made eligible for another attempt, subject to its retry policy.
+7. If another attempt is permitted, a retry event is scheduled through the transactional outbox and published to Redis Streams.
+8. If the maximum number of attempts has been exhausted, the job transitions to `DEAD`.
 
-This allows another worker to continue processing jobs abandoned by failed workers.
+This allows another worker to continue processing jobs abandoned by failed workers without requiring the original API client to resubmit them.
 
-### Live Docker worker-crash demonstration
+### 4.2 Live Docker Worker-Crash Demonstration
 
 A live recovery test was performed using Docker Compose:
 
 1. A worker claimed a job and began processing it.
-2. The active worker container was terminated.
+2. The active worker container was terminated while the job was executing.
 3. The job remained recorded as `RUNNING` in PostgreSQL while its lease was still active.
 4. A replacement worker was started.
 5. The recovery process detected the expired lease and recovered the job.
-6. The job was scheduled for another attempt and successfully completed by the replacement worker.
+6. The job was scheduled for another attempt through the outbox and Redis Streams.
+7. The replacement worker successfully completed the job.
 
 The recovery logs included:
 
@@ -113,11 +131,25 @@ The recovery logs included:
 Recovered 1 expired job lease(s)
 ```
 
+The observed final result was:
+
+| Metric | Result |
+|---|---|
+| Initial status | `RUNNING` |
+| Initial attempt count | 1 |
+| Recovery | Successful |
+| Final attempt count | 2 |
+| Final HTTP status | 200 |
+| Webhook result | DELIVERED |
+| Final job status | `SUCCEEDED` |
+
 The job ultimately reached `SUCCEEDED`, with its webhook request returning HTTP 200.
+
+**External side-effect caveat:** The original webhook request may already have reached the destination before the worker was terminated. Consequently, the retry could cause the webhook to be delivered more than once. The demonstration validates job recovery, not exactly-once webhook delivery.
 
 The complete test procedure and observed results are documented in [Live Docker Worker-Crash Recovery](live-crash-recovery.md).
 
-### Claim-token protection
+### 4.3 Claim-token Protection
 
 QueuePilot uses claim tokens to protect job state transitions from stale workers.
 
@@ -129,19 +161,23 @@ Claim-token validation protects database state; it cannot guarantee that an old 
 
 ## 5. Duplicate Message Handling
 
-Redis Streams provides at-least-once message delivery. Consequently, a message may be delivered or processed more than once.
+Redis Streams provides at-least-once message delivery. Consequently, a message may be delivered more than once.
 
 QueuePilot does not rely on Redis message delivery alone to determine whether a job should execute.
 
 Before processing a message, the worker checks the corresponding job state in PostgreSQL and attempts to claim the job through the database claim mechanism.
 
-The claim operation uses PostgreSQL row-level locking with `FOR UPDATE SKIP LOCKED`.
+The claim operation uses PostgreSQL row-level locking with:
 
-This ensures that concurrent workers cannot successfully claim the same eligible job through the normal claim path.
+```sql
+FOR UPDATE SKIP LOCKED
+```
+
+This prevents competing workers from successfully claiming the same eligible job concurrently through the normal claim path.
 
 Messages that refer to jobs that are already completed, currently claimed, or otherwise ineligible are handled according to the job's current database state rather than being treated as new work.
 
-### Redis pending-message recovery
+### 5.1 Redis Pending-message Recovery
 
 If a worker consumes a Redis message but fails before acknowledging it, the message can remain in the consumer group's pending entries list.
 
@@ -173,7 +209,7 @@ Without an outbox, a failure could occur after a job is committed to PostgreSQL 
 
 The outbox addresses this problem.
 
-### Job submission flow
+### 6.1 Job Submission Flow
 
 When a client submits a job:
 
@@ -181,12 +217,13 @@ When a client submits a job:
 2. The corresponding outbox event is inserted in the same database transaction.
 3. Both changes commit atomically.
 4. A background publisher retrieves unpublished outbox events.
-5. The publisher sends the events to Redis Streams.
-6. Successfully published events are marked as published.
+5. The publisher claims eligible events using database lease information.
+6. The publisher sends the events to Redis Streams.
+7. Successfully published events are marked as published.
 
 If the database transaction fails, neither the job nor its outbox event is committed.
 
-### Duplicate publishing
+### 6.2 Duplicate Publishing
 
 A publisher may successfully send an event to Redis but crash before marking that event as published in PostgreSQL.
 
@@ -198,7 +235,7 @@ The outbox provides reliable publication intent, not exactly-once message delive
 
 ## 7. Idempotency and Execution Safety
 
-### Idempotent job submission
+### 7.1 Idempotent Job Submission
 
 QueuePilot supports client-provided idempotency keys for job submission.
 
@@ -213,7 +250,7 @@ Request equivalence considers the job type, payload, priority, maximum attempts,
 
 This prevents accidental duplicate job creation when clients retry API requests after network failures or uncertain responses.
 
-### Execution semantics
+### 7.2 Execution Semantics
 
 QueuePilot provides at-least-once execution semantics.
 
@@ -247,7 +284,11 @@ A lease expiration and an execution timeout are different concepts:
 - **Execution timeout:** Limits how long an individual handler operation is allowed to run.
 - **Lease expiration:** Indicates that a worker has stopped maintaining ownership of a running job.
 
-An expired lease does not guarantee that the previous worker or an external operation has physically stopped. This is another reason external operations should be designed to tolerate retries and duplicate requests.
+An expired lease does not guarantee that the previous worker or an external operation has physically stopped.
+
+For example, an HTTP request initiated by a worker may already have reached its destination even if the worker subsequently loses its lease.
+
+This is another reason external operations should be designed to tolerate retries and duplicate requests.
 
 ## 9. Database and Redis Responsibilities
 
@@ -279,7 +320,7 @@ The current implementation focuses on reliable submission, delayed availability,
 
 ## 11. Reliability Guarantees and Limitations
 
-### Implemented guarantees
+### 11.1 Implemented Guarantees
 
 QueuePilot currently provides:
 
@@ -296,8 +337,9 @@ QueuePilot currently provides:
 - Redis pending-message recovery using `XCLAIM`.
 - Graceful worker shutdown with in-flight job draining.
 - Integration and concurrency tests covering important reliability paths.
+- Live Docker worker-crash recovery validation.
 
-### Known limitations
+### 11.2 Known Limitations
 
 The current implementation does not provide:
 
@@ -307,6 +349,7 @@ The current implementation does not provide:
 - Retry jitter.
 - A general-purpose recurring job scheduler.
 - A general-purpose PostgreSQL-to-Redis reconciliation service.
+- A separate Redis dead-letter stream.
 - Public API workflows for job cancellation or manual retry.
 - Production-grade account and API-key provisioning workflows.
 

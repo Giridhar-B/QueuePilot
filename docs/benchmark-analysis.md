@@ -2,14 +2,14 @@
 
 ## 1. Objective
 
-This benchmark evaluates how QueuePilot's job-processing throughput and execution latency change when scaling the number of worker containers.
+This benchmark evaluates how QueuePilot's job-processing throughput and end-to-end latency change when scaling the number of worker containers.
 
 The experiment compares:
 
 - A single-worker configuration.
 - A three-worker configuration.
 
-The objective is to measure the impact of horizontal worker scaling on job-processing performance while checking for duplicate successful executions.
+The objective is to measure the impact of horizontal worker scaling on job-processing performance while checking whether the tested workload produces duplicate successful executions.
 
 ## 2. Test Environment
 
@@ -24,9 +24,9 @@ The objective is to measure the impact of horizontal worker scaling on job-proce
 | Job handler | EMAIL |
 | Benchmark script | `scripts/benchmark.py` |
 
-The benchmark used the same application and workload configuration for both worker configurations.
+The same application version, workload configuration, machine, and Docker resource allocation were used for both worker configurations.
 
-### Hardware and runtime allocation
+### 2.1 Hardware and Runtime Allocation
 
 | Resource | Configuration |
 |---|---|
@@ -35,15 +35,15 @@ The benchmark used the same application and workload configuration for both work
 | Docker CPU allocation | 16 CPUs |
 | Docker memory allocation | Approximately 7.6 GiB |
 
-Both worker configurations were benchmarked on the same machine and Docker resource allocation.
+Both configurations ran on the same machine and Docker resource allocation.
 
 Both configurations ran on a single Docker host. This benchmark does not measure multi-host networking, cross-machine coordination, or distributed deployment performance.
 
 ## 3. Benchmark Methodology
 
-The benchmark compared one worker against three workers.
+The benchmark compared one worker against three workers under the same measured workload.
 
-### Workload configuration
+### 3.1 Workload Configuration
 
 | Parameter | Value |
 |---|---:|
@@ -52,29 +52,75 @@ The benchmark compared one worker against three workers.
 | Benchmark runs per configuration | 3 |
 | Warm-up jobs per run | 20 |
 | Total measured jobs per configuration | 900 |
+| Total measured jobs across both configurations | 1,800 |
 | Maximum execution attempts | 1 |
 | Job handler | EMAIL |
 
-Each worker configuration completed three benchmark runs, with 300 measured jobs per run.
+Each worker configuration completed three benchmark runs. Every run submitted 20 warm-up jobs followed by 300 measured jobs.
 
-Warm-up jobs were executed before collecting measurements.
+Warm-up jobs were excluded from the reported measured-job totals and performance calculations.
 
-Latency is measured end-to-end, from the job's `created_at` timestamp to its `completed_at` timestamp in PostgreSQL. It includes queue waiting time and job processing time.
+### 3.2 Latency Measurement
 
-Throughput is calculated as the number of successfully completed measured jobs divided by the elapsed time between the earliest job creation timestamp and the latest job completion timestamp in that run.
+End-to-end job latency is calculated using the PostgreSQL timestamps:
 
-The benchmark recorded:
+```text
+Latency = completed_at - created_at
+```
+
+This measures the elapsed time between job creation and completion.
+
+It includes:
+
+- Queue waiting time.
+- Outbox publication and message delivery.
+- Worker polling and job claiming.
+- Handler execution.
+- Completion persistence.
+
+Therefore, the reported latency is not just the time spent inside the job handler.
+
+### 3.3 Throughput Measurement
+
+Throughput is calculated for each benchmark run as:
+
+```text
+Throughput =
+    Successfully completed measured jobs
+    /
+    (Latest completion timestamp - Earliest creation timestamp)
+```
+
+The measurement window starts at the earliest creation timestamp among the measured jobs and ends at the latest completion timestamp among those jobs.
+
+The reported average throughput is the arithmetic mean of the three run-level throughput measurements for each worker configuration.
+
+### 3.4 Latency Percentiles
+
+The benchmark calculates p50, p95, and p99 latency from the measured job latencies.
+
+The percentile helper sorts the latency values and uses the nearest-index calculation:
+
+```text
+index = round((n - 1) × percentile / 100)
+```
+
+The value at the resulting index is reported as the percentile.
+
+### 3.5 Recorded Metrics
+
+The benchmark records:
 
 - Average job-processing throughput.
-- p50 execution latency.
-- p95 execution latency.
-- p99 execution latency.
+- p50 end-to-end latency.
+- p95 end-to-end latency.
+- p99 end-to-end latency.
 - Successful job count.
 - Duplicate successful executions.
 
 ## 4. Benchmark Results
 
-### Performance comparison
+### 4.1 Performance Comparison
 
 | Metric | 1 Worker | 3 Workers |
 |---|---:|---:|
@@ -85,25 +131,23 @@ The benchmark recorded:
 | Successful jobs | 900/900 | 900/900 |
 | Duplicate successful executions | 0 | 0 |
 
-### Throughput improvement
+### 4.2 Throughput Improvement
 
-The throughput improvement was calculated as:
+The throughput improvement is calculated as:
 
 ```text
 Throughput improvement = 17.92 / 8.26
-
-                         = 2.17x
+                       = 2.17x
 ```
 
-The three-worker configuration achieved approximately **2.17 times the throughput** of the single-worker configuration.
+The three-worker configuration achieved approximately **2.17 times the average throughput** of the single-worker configuration.
 
-### Scaling efficiency
+### 4.3 Scaling Efficiency
 
-Ideal throughput with three workers, assuming linear scaling:
+Assuming ideal linear scaling, the expected throughput with three workers would be:
 
 ```text
 Ideal throughput = 8.26 × 3
-
                  = 24.78 jobs/sec
 ```
 
@@ -111,55 +155,65 @@ Observed scaling efficiency:
 
 ```text
 Scaling efficiency = (17.92 / 24.78) × 100
-
-                   = 72.4%
+                   = 72.3%
 ```
 
-The measured scaling efficiency was approximately **72.4%**.
+The measured scaling efficiency was approximately **72.4%** using the rounded benchmark values.
 
 This indicates that adding workers improved throughput, although the system did not achieve perfectly linear scaling.
 
-### p95 latency reduction
+### 4.4 p95 Latency Reduction
 
 ```text
 p95 reduction = ((19.38 - 1.77) / 19.38) × 100
-
               = 90.9%
 ```
 
-The three-worker configuration showed approximately **90.9% lower p95 latency** compared with the single-worker configuration.
+The three-worker configuration showed approximately **90.9% lower p95 end-to-end latency** compared with the single-worker configuration.
 
 ## 5. Results Analysis
 
-### 5.1 Horizontal scaling
+### 5.1 Horizontal Scaling
 
 Increasing the worker count from one to three increased average throughput from 8.26 to 17.92 jobs per second.
 
 This demonstrates that QueuePilot can process jobs concurrently across multiple worker containers.
 
-Each worker performs polling sequentially: overlapping poll executions are prevented, and messages fetched in a batch are processed one at a time. Running three worker containers allows jobs to be processed concurrently across containers.
+Each worker's polling loop prevents overlapping poll executions, and messages fetched in a batch are processed sequentially. Running multiple worker containers allows different jobs to be processed concurrently across containers.
 
-The single-worker throughput of 8.26 jobs/sec is an observed result for this workload and environment, not a fixed system capacity limit. The benchmark did not isolate individual bottlenecks, so no specific cause is attributed to the measured throughput.
+The single-worker throughput of 8.26 jobs/sec is an observed result for this workload and environment, not a fixed system capacity limit.
 
-### 5.2 Latency improvement
+The benchmark did not isolate individual bottlenecks, so no specific cause is attributed to the measured throughput.
+
+### 5.2 Latency Improvement
 
 The p50, p95, and p99 latency measurements were all lower in the three-worker configuration.
 
-The reduction in p95 latency was particularly significant, indicating that jobs experienced substantially less waiting time under the tested workload.
+The p95 latency reduction was particularly significant, indicating that jobs experienced substantially less end-to-end waiting time under the tested workload.
 
-### 5.3 Execution correctness
+Jobs are submitted in a burst. Consequently, much of the latency improvement reflects faster queue draining rather than a reduction in the processing time of an individual job.
+
+The latency results should therefore be interpreted as end-to-end workload measurements, not isolated handler execution benchmarks.
+
+### 5.3 Execution Correctness
 
 Both configurations completed all 900 measured jobs successfully.
 
 The benchmark recorded zero duplicate successful executions in either configuration.
 
-This is an observation from the tested workload, not a guarantee of exactly-once execution across all possible failure scenarios.
+This is an observation from the tested workload. It does not establish exactly-once execution or guarantee that duplicate external side effects cannot occur during worker crashes, message redelivery, or other failure scenarios.
 
-### 5.4 Scaling overhead
+QueuePilot uses at-least-once processing semantics. PostgreSQL claim validation protects job state against stale executions, but external operations may still be repeated.
 
-The measured scaling efficiency was 72.4%, rather than 100%.
+### 5.4 Scaling Overhead
 
-The benchmark did not isolate the individual sources of scaling overhead. Shared PostgreSQL and Redis resources, database coordination, worker polling, and container resource contention are potential contributors, but their individual impact was not measured.
+The measured scaling efficiency was approximately 72.4%, rather than 100%.
+
+The benchmark did not isolate the individual sources of scaling overhead.
+
+Shared PostgreSQL and Redis resources, database coordination, worker polling, and container resource contention are potential contributors, but their individual impact was not measured.
+
+These should be treated as possible explanations rather than confirmed bottlenecks.
 
 ## 6. Workload Limitations
 
@@ -174,20 +228,23 @@ It should not be interpreted as:
 - A real email delivery performance benchmark.
 - A CPU-intensive processing benchmark.
 - A maximum system capacity measurement.
+- A multi-host distributed deployment benchmark.
 - A production-scale performance guarantee.
 
-The measurements are specific to the tested environment and workload.
+The measurements are specific to the tested machine, Docker allocation, worker configurations, and workload.
 
 ## 7. Reproducing the Benchmark
 
-The benchmark script is located at `scripts/benchmark.py`.
+The benchmark script is located at:
+
+`scripts/benchmark.py`
 
 The benchmark deployment uses the following Docker Compose files:
 
 - `docker-compose.yml`
 - `docker-compose.benchmark.yml`
 
-### Single-worker configuration
+### 7.1 Single-Worker Configuration
 
 Start the application with one worker:
 
@@ -195,7 +252,7 @@ Start the application with one worker:
 docker compose -f docker-compose.yml -f docker-compose.benchmark.yml up -d --build --scale worker=1
 ```
 
-### Three-worker configuration
+### 7.2 Three-Worker Configuration
 
 Start the application with three workers:
 
@@ -203,7 +260,7 @@ Start the application with three workers:
 docker compose -f docker-compose.yml -f docker-compose.benchmark.yml up -d --build --scale worker=3
 ```
 
-### Run the benchmark
+### 7.3 Run the Benchmark
 
 Execute the benchmark script with a unique run identifier:
 
@@ -211,30 +268,41 @@ Execute the benchmark script with a unique run identifier:
 python scripts/benchmark.py <unique-run-id>
 ```
 
-Each benchmark run submits 20 warm-up jobs followed by 300 measured jobs.
+Each benchmark run submits:
 
-To reproduce the recorded methodology, execute three runs for each worker configuration, using a different run identifier for every execution.
+1. 20 warm-up jobs.
+2. 300 measured jobs.
 
-The script collects job completion data from PostgreSQL and calculates throughput and latency metrics. Each run's results are saved as a JSON report in:
+To reproduce the recorded methodology:
+
+1. Start the application with one worker.
+2. Execute three benchmark runs using unique run identifiers.
+3. Start the application with three workers.
+4. Execute another three benchmark runs using different unique run identifiers.
+5. Compare the resulting throughput, latency, and execution counts.
+
+The script collects job completion data from PostgreSQL and calculates throughput and latency metrics.
+
+Each run's results are saved as a JSON report in:
 
 ```text
 benchmark-results/
 ```
 
-**Note:** Run the benchmark separately for each worker configuration. The benchmark submits actual jobs to the running QueuePilot instance.
+**Important:** The benchmark submits actual jobs to the running QueuePilot instance. Running the script is not a read-only operation. Use a unique run identifier for each execution to keep benchmark results distinguishable.
 
 ## 8. Summary
 
-The benchmark demonstrated measurable performance improvements when scaling QueuePilot from one worker to three workers.
+The benchmark demonstrated measurable performance improvements when scaling QueuePilot from one worker to three workers under the tested lightweight job-processing workload.
 
 Key findings:
 
 - **2.17× throughput improvement** with three workers.
-- **72.4% measured scaling efficiency**.
-- **90.9% reduction in p95 latency**.
-- **900 successful jobs** in each configuration.
+- **Approximately 72.4% measured scaling efficiency**.
+- **90.9% reduction in p95 end-to-end latency**.
+- **900 successful measured jobs** in each configuration.
 - **Zero duplicate successful executions** observed in either configuration.
 
-These results demonstrate the effectiveness of horizontal worker scaling under the tested lightweight job-processing workload.
+These results provide quantitative evidence that QueuePilot can process jobs concurrently across multiple worker containers and that horizontal scaling improves throughput under the tested workload.
 
-The benchmark provides quantitative evidence of QueuePilot's concurrent job-processing capabilities while acknowledging the limitations of the test environment and handler implementation.
+The measurements are workload- and environment-specific. They demonstrate observed scaling behavior rather than guaranteeing exactly-once execution, maximum system capacity, or production performance.
